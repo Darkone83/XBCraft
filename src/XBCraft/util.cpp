@@ -18,6 +18,49 @@
 #include "util.h"
 
 /* =========================================================================
+   Float to int
+   Inline x87, because the CRT helpers (__ftol2_sse) are absent from the
+   Xbox CRT.
+========================================================================= */
+
+int FastFloor(float x)
+{
+    int   result;
+    short cw_save, cw_floor;
+    __asm
+    {
+        fnstcw  word ptr[cw_save]
+        mov     ax, word ptr[cw_save]
+        and ax, 0F3FFh
+        or ax, 0400h
+        mov     word ptr[cw_floor], ax
+        fld     x
+        fldcw   word ptr[cw_floor]
+        fistp   dword ptr[result]
+        fldcw   word ptr[cw_save]
+    }
+    return result;
+}
+
+int FastRound(float x)
+{
+    int   result;
+    short cw_save, cw_near;
+    __asm
+    {
+        fnstcw  word ptr[cw_save]
+        mov     ax, word ptr[cw_save]
+        and ax, 0F3FFh
+        mov     word ptr[cw_near], ax
+        fld     x
+        fldcw   word ptr[cw_near]
+        fistp   dword ptr[result]
+        fldcw   word ptr[cw_save]
+    }
+    return result;
+}
+
+/* =========================================================================
    Random helpers
    Used by world gen (world.c calls simplex noise but main.c uses these
    for plant/tree placement decisions).

@@ -5,9 +5,11 @@
     Based on the ScorchedXB / XbJazz render pattern:
       - Direct3DCreate8() then Direct3D_CreateDevice() free functions
       - D3DFMT_X8R8G8B8 backbuffer
-      - D3DFMT_D16 depth buffer (EnableAutoDepthStencil TRUE)
+      - D3DFMT_D24S8 depth buffer (16 bits is too coarse with a near plane
+        of 0.1 blocks)
       - D3DPRESENT_INTERVAL_ONE (vsync 60fps)
       - XGetVideoFlags() progressive/widescreen detection
+      - 2x multisampling, as in the EOS loader
       - Fallback to plain 480i if requested mode fails
 
     Fixed-function world render states are set once after device creation
@@ -16,13 +18,15 @@
       - D3DRS_ZENABLE       TRUE  -- depth test always on for 3D
       - D3DRS_ZWRITEENABLE  TRUE  -- write depth for opaque geometry
       - D3DRS_CULLMODE      CCW   -- standard backface cull
-      - D3DRS_DITHERENABLE  TRUE  -- smooths color banding on 16-bit depth
+      - D3DRS_DITHERENABLE  TRUE  -- smooths color banding
 
     BeginFrame clears both TARGET and ZBUFFER every frame.
 ---------------------------------------------------------------------------*/
 
 #include <xtl.h>
 #include "render.h"
+#include "config.h"
+#include "trace.h"
 
 /* --- exported globals ---------------------------------------------------- */
 
@@ -31,33 +35,74 @@ LPDIRECTSOUND     g_pDS = NULL;
 DWORD             g_dwDisplayW = 640;
 DWORD             g_dwDisplayH = 480;
 
-/* --- internal: resolve display mode ------------------------------------- */
+int g_video_res = VIDEO_AUTO;
+int g_video_aa = 1;
+
+static int         s_samples = 1;
+static const char* s_mode = "480i";
+static int         s_bootRes, s_bootAa;
+
+int         Render_Samples(void) { return s_samples; }
+const char* Render_ModeName(void) { return s_mode; }
+
+int Render_NeedsRestart(void)
+{
+    return g_video_res != s_bootRes || g_video_aa != s_bootAa;
+}
+
+/* --- internal: resolve display mode -------------------------------------
+   As in EOS and DarkDash.  A standard-definition display must be asked for
+   with D3DPRESENTFLAG_INTERLACED, or device creation can fail on a 1.6.     */
 
 static DWORD SetupDisplayMode(void)
 {
-    DWORD dwVid = XGetVideoFlags();
-    DWORD dwFlags = 0;
+    DWORD vid = XGetVideoFlags();
 
-    if (dwVid & XC_VIDEO_FLAGS_HDTV_720p)
+    g_dwDisplayW = 640;
+    g_dwDisplayH = 480;
+    if ((vid & XC_VIDEO_FLAGS_HDTV_720p) && g_video_res != VIDEO_480)
     {
         g_dwDisplayW = 1280;
         g_dwDisplayH = 720;
-        dwFlags = D3DPRESENTFLAG_PROGRESSIVE | D3DPRESENTFLAG_WIDESCREEN;
+        s_mode = "720p";
+        return D3DPRESENTFLAG_PROGRESSIVE | D3DPRESENTFLAG_WIDESCREEN;
     }
-    else if (dwVid & XC_VIDEO_FLAGS_HDTV_480p)
+    if (vid & XC_VIDEO_FLAGS_HDTV_480p)
     {
-        g_dwDisplayW = 640;
-        g_dwDisplayH = 480;
-        dwFlags = D3DPRESENTFLAG_PROGRESSIVE;
+        s_mode = "480p";
+        return D3DPRESENTFLAG_PROGRESSIVE;
     }
-    else
-    {
-        g_dwDisplayW = 640;
-        g_dwDisplayH = 480;
-        dwFlags = 0;
-    }
+    s_mode = "480i";
+    return D3DPRESENTFLAG_INTERLACED;
+}
 
-    return dwFlags;
+/* Multisampling falls back to none at the same resolution.  It also falls
+   back when it would leave too little memory for the world.                */
+static HRESULT CreateDevice(D3DPRESENT_PARAMETERS* pp, int aa)
+{
+    MEMORYSTATUS ms;
+    HRESULT hr;
+
+    s_samples = 1;
+    if (aa)
+    {
+        pp->MultiSampleType = D3DMULTISAMPLE_2_SAMPLES_MULTISAMPLE_LINEAR;
+        hr = Direct3D_CreateDevice(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, NULL,
+            D3DCREATE_HARDWARE_VERTEXPROCESSING, pp, &g_pd3dDevice);
+        if (SUCCEEDED(hr) && g_pd3dDevice)
+        {
+            GlobalMemoryStatus(&ms);
+            if (ms.dwAvailPhys >= VIDEO_MIN_FREE)
+            {
+                s_samples = 2;
+                return hr;
+            }
+        }
+        if (g_pd3dDevice) { g_pd3dDevice->Release(); g_pd3dDevice = NULL; }
+    }
+    pp->MultiSampleType = D3DMULTISAMPLE_NONE;
+    return Direct3D_CreateDevice(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, NULL,
+        D3DCREATE_HARDWARE_VERTEXPROCESSING, pp, &g_pd3dDevice);
 }
 
 /* --- internal: set permanent fixed-function render states --------------- */
@@ -77,7 +122,7 @@ static void SetWorldRenderStates(void)
     /* Backface culling -- CCW winding from cube.c */
     g_pd3dDevice->SetRenderState(D3DRS_CULLMODE, D3DCULL_CW);
 
-    /* Dither -- smooths colour banding visible with D3DFMT_D16 */
+    /* Dither -- smooths colour banding */
     g_pd3dDevice->SetRenderState(D3DRS_DITHERENABLE, TRUE);
 
     /* Alpha test -- discard magenta (1,0,1) transparent pixels in atlas.
@@ -122,19 +167,15 @@ HRESULT Render_Init(void)
     pp.MultiSampleType = D3DMULTISAMPLE_NONE;
     pp.SwapEffect = D3DSWAPEFFECT_DISCARD;
     pp.EnableAutoDepthStencil = TRUE;
-    pp.AutoDepthStencilFormat = D3DFMT_D16;
+    pp.AutoDepthStencilFormat = D3DFMT_D24S8;
     pp.FullScreen_PresentationInterval = D3DPRESENT_INTERVAL_ONE;
     pp.Flags = dwPresentFlags;
 
     Direct3DCreate8(D3D_SDK_VERSION);
 
-    hr = Direct3D_CreateDevice(
-        D3DADAPTER_DEFAULT,
-        D3DDEVTYPE_HAL,
-        NULL,
-        D3DCREATE_HARDWARE_VERTEXPROCESSING,
-        &pp,
-        &g_pd3dDevice);
+    s_bootRes = g_video_res;
+    s_bootAa = g_video_aa;
+    hr = CreateDevice(&pp, g_video_aa);
 
     /* Fallback: plain 480i if the requested mode failed */
     if (FAILED(hr))
@@ -144,15 +185,9 @@ HRESULT Render_Init(void)
 
         pp.BackBufferWidth = 640;
         pp.BackBufferHeight = 480;
-        pp.Flags = 0;
-
-        hr = Direct3D_CreateDevice(
-            D3DADAPTER_DEFAULT,
-            D3DDEVTYPE_HAL,
-            NULL,
-            D3DCREATE_HARDWARE_VERTEXPROCESSING,
-            &pp,
-            &g_pd3dDevice);
+        pp.Flags = D3DPRESENTFLAG_INTERLACED;
+        s_mode = "480i";
+        hr = CreateDevice(&pp, 0);
     }
 
     if (FAILED(hr))
@@ -160,8 +195,9 @@ HRESULT Render_Init(void)
 
     /* Set permanent fixed-function world render states */
     SetWorldRenderStates();
+    g_pd3dDevice->SetRenderState(D3DRS_MULTISAMPLEANTIALIAS, TRUE);
 
-    /* DirectSound -- required before XMV and any audio */
+    /* DirectSound -- required before any audio */
     DirectSoundCreate(NULL, &g_pDS, NULL);
 
     return S_OK;
@@ -177,7 +213,7 @@ void Render_BeginFrame(D3DCOLOR clearColor)
 {
     g_pd3dDevice->Clear(
         0, NULL,
-        D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER,
+        D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL,
         clearColor, 1.0f, 0);
 
     g_pd3dDevice->BeginScene();
@@ -185,8 +221,10 @@ void Render_BeginFrame(D3DCOLOR clearColor)
 
 void Render_EndFrame(void)
 {
+    Trace_Phase(TRACE_MAIN, "Present");
     g_pd3dDevice->EndScene();
     g_pd3dDevice->Present(NULL, NULL, NULL, NULL);
+    Trace_Phase(TRACE_MAIN, "after Present");
 }
 
 void Render_SetFog(float fStart, float fEnd, D3DCOLOR color)

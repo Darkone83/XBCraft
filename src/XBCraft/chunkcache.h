@@ -11,7 +11,10 @@
         [Data     variable ] RLE-compressed block arrays, one per chunk
 
     Index is an open-addressing hash table stored directly in the file.
-    Lookup is O(1) average: one SetFilePointer + ReadFile per probe.
+    A copy is kept in RAM, so lookups do not touch the disk.
+
+    Only chunks that the player has edited are stored.  Everything else is
+    regenerated from the seed.
 
     RLE format (per chunk):
         Scan order: for each x in [0,CHUNK_SIZE), z in [0,CHUNK_SIZE),
@@ -21,11 +24,14 @@
         Maximum compressed size: 2 * CHUNK_SIZE * CHUNK_SIZE * WORLD_Y_MAX
         Typical compressed size: ~4-8 KB (mostly air columns).
 
+    After ChunkCache_Init, all access to the file goes through the
+    background loader (stream.h).
+
     All I/O uses CreateFileA / ReadFile / WriteFile / SetFilePointer.
     No CRT file functions (RXDK safe).
 ---------------------------------------------------------------------------*/
 
-#include "map.h"
+#include "grid.h"
 
 /* -------------------------------------------------------------------------
    Init / shutdown
@@ -36,23 +42,51 @@
    Returns 1 on success, 0 on failure.                                     */
 int  ChunkCache_Init(int seed);
 
-/* Flush all pending writes and close the file.                            */
+/* Read the seed of the world saved in D:\\chunks.dat without opening it for
+   use.  Returns 0 if there is no usable file.  Pass the result to
+   ChunkCache_Init() at boot; any other seed deletes the saved world.      */
+int  ChunkCache_StoredSeed(int* seed);
+
+/* Finish all pending writes and close the file.                           */
 void ChunkCache_Shutdown(void);
 
 /* -------------------------------------------------------------------------
-   Query / load / store
+   Packed chunks
+   The RLE format in the file is also used for distant chunks in RAM.
+   Buffers come from malloc().
 ------------------------------------------------------------------------- */
 
-/* Returns 1 if chunk (p,q) is present in the index.                      */
-int  ChunkCache_Has(int p, int q);
+/* Returns a new buffer, or NULL if there is no memory.                    */
+unsigned char* ChunkCache_Pack(const BlockGrid* g, int* size);
 
-/* Decompress chunk (p,q) from the file into map (which must already be
-   allocated via map_alloc).  Returns 1 on success, 0 on miss or error.   */
-int  ChunkCache_Load(int p, int q, Map* map);
+/* g must be allocated and empty.  Returns 0 if the data is corrupt.       */
+int  ChunkCache_Unpack(const unsigned char* data, int size, BlockGrid* g);
 
-/* Compress and write chunk (p,q) from map into the file.
-   Updates the index entry.  Returns 1 on success, 0 on error.            */
-int  ChunkCache_Store(int p, int q, Map* map);
+/* Checks a buffer without unpacking it.  *top receives the chunk height.  */
+int  ChunkCache_Validate(const unsigned char* data, int size, int* top);
+
+/* -------------------------------------------------------------------------
+   Background reads and writes
+------------------------------------------------------------------------- */
+
+typedef struct CCRead CCRead;
+
+/* Start loading chunk (p,q).  Returns NULL if it is not in the file.      */
+CCRead* ChunkCache_BeginRead(int p, int q);
+
+/* 0 = still loading.  Otherwise frees the read and returns 1 (the caller
+   owns *data) or -1 (the read failed or the data is corrupt).             */
+int  ChunkCache_PollRead(CCRead* r, unsigned char** data, int* size, int* top);
+void ChunkCache_CancelRead(CCRead* r);
+
+/* Queue packed data for writing.  Copies data.  Returns 0 if the index is
+   full or there is no memory.  Until the write finishes, BeginRead serves
+   the chunk from the copy.                                                */
+int  ChunkCache_Write(int p, int q, const unsigned char* data, int size);
+
+/* Free finished writes, and queue failed ones again.  Returns 1 if any had
+   failed.                                                                 */
+int  ChunkCache_ServiceWrites(void);
 
 /* -------------------------------------------------------------------------
    Save / load player state  (D:\save.dat)

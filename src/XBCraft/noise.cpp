@@ -283,3 +283,54 @@ float simplex3(
     }
     return (1.0f + total / max) / 2.0f;
 }
+
+/* Upper bound on |noise2| and |noise3|, with margin.  Both are <= 1.0.     */
+#define NOISE_BOUND 1.1f
+
+int simplex2_above(
+    float x, float y,
+    int octaves, float persistence, float lacunarity, float threshold)
+{
+    float freq = 1.0f, amp = 1.0f, max = 1.0f, rest = 0.0f, a = 1.0f;
+    float total, need;
+    int i;
+
+    for (i = 1; i < octaves; i++) { a *= persistence; rest += a; }
+    need = (threshold * 2.0f - 1.0f) * (1.0f + rest);
+
+    total = noise2(x, y);
+    for (i = 1; i < octaves; i++)
+    {
+        if (total + rest * NOISE_BOUND < need) return 0;
+        freq *= lacunarity;
+        amp *= persistence;
+        max += amp;
+        rest -= amp;
+        total += noise2(x * freq, y * freq) * amp;
+    }
+    return (1.0f + total / max) / 2.0f > threshold;
+}
+
+int simplex3_above(
+    float x, float y, float z,
+    int octaves, float persistence, float lacunarity, float threshold)
+{
+    float freq = 1.0f, amp = 1.0f, max = 1.0f, rest = 0.0f, a = 1.0f;
+    float total, need;
+    int i;
+
+    for (i = 1; i < octaves; i++) { a *= persistence; rest += a; }
+    need = (threshold * 2.0f - 1.0f) * (1.0f + rest);
+
+    total = noise3(x, y, z);
+    for (i = 1; i < octaves; i++)
+    {
+        if (total + rest * NOISE_BOUND < need) return 0;
+        freq *= lacunarity;
+        amp *= persistence;
+        max += amp;
+        rest -= amp;
+        total += noise3(x * freq, y * freq, z * freq) * amp;
+    }
+    return (1.0f + total / max) / 2.0f > threshold;
+}

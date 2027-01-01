@@ -43,6 +43,8 @@ typedef struct {
 extern "C" {
 #endif
 
+    int    FastFloor(float x);      /* rounds towards -infinity           */
+    int    FastRound(float x);      /* rounds to nearest                  */
     int    rand_int(int n);
     double rand_double(void);
     void   update_fps(FPS* fps);

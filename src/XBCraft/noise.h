@@ -41,6 +41,16 @@ extern "C" {
         float x, float y, float z,
         int octaves, float persistence, float lacunarity);
 
+    /* Same result as (simplexN(...) > threshold), but stops as soon as the
+       remaining octaves cannot change the answer.                          */
+    int simplex2_above(
+        float x, float y,
+        int octaves, float persistence, float lacunarity, float threshold);
+
+    int simplex3_above(
+        float x, float y, float z,
+        int octaves, float persistence, float lacunarity, float threshold);
+
 #ifdef __cplusplus
 }
 #endif

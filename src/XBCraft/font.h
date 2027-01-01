@@ -2,26 +2,26 @@
 #include <xtl.h>
 
 /*---------------------------------------------------------------------------
-    ScorchedXB - font.h
-    5x7 bitmap font renderer adapted from XbDiag.
+    XbCraft - font.h
+    Proportional, anti-aliased text from a baked glyph atlas, after
+    eos_font.cpp from the EOS loader.
 
-    No external dependencies -- pure vertex rendering, no textures.
-    Font_Load ignores pszPath (built-in glyph data); uHeightPx sets scale.
-    Scale = uHeightPx / 7.0f  (7 rows per glyph).
+    The atlas holds several sizes.  Font_Load picks the closest one, and
+    draws it 1:1 when it is close enough, so text stays sharp at 480p and
+    720p.  tools\font\bakefont.py builds font_data.h.
 
-    SD mode (480i/576i): call Font_SetSD(TRUE) after Render_Init.
-      - 1.5x vertical dot height (scanline-safe)
-      - Wider advance (6.5 vs 6.0 design px)
-      - Alpha-blended drop shadow
+    Font_Load may be called at any time after Render_Init, but not between
+    BeginFrame and EndFrame.
 ---------------------------------------------------------------------------*/
 
 typedef struct Font_s Font;
 
+/* uHeightPx is the height of a capital letter.  pszPath is not used.       */
 Font* Font_Load(const char* pszPath, unsigned uHeightPx);
-void   Font_Free(Font* pFont);
-void   Font_Draw(Font* pFont, const char* pszText, float x, float y, DWORD color);
-float  Font_Width(Font* pFont, const char* pszText);
-float  Font_Height(Font* pFont);
+void  Font_Free(Font* pFont);
 
-/* Call once after video mode detection */
-void   Font_SetSD(int bSD);
+/* y is the top of the capital letters.  The alpha of the colour fades both
+   the text and its shadow.  Sets every state that it needs.                */
+void  Font_Draw(Font* pFont, const char* pszText, float x, float y, DWORD color);
+float Font_Width(Font* pFont, const char* pszText);
+float Font_Height(Font* pFont);

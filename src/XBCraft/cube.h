@@ -2,64 +2,78 @@
 #define _cube_h_
 
 /*---------------------------------------------------------------------------
-    CraftXB - cube.h
+    XbCraft - cube.h
     Voxel geometry builders.
 
-    Vertex format for solid geometry (D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX1):
+    Vertex format (D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX1):
         float  x, y, z      -- position        (12 bytes, offset  0)
-        DWORD  diffuse       -- D3DCOLOR XRGB   ( 4 bytes, offset 12)
-        float  u, v          -- atlas texcoord  ( 8 bytes, offset 16)
-        --                                        24 bytes total
+        DWORD  diffuse      -- D3DCOLOR XRGB   ( 4 bytes, offset 12)
+        float  u, v         -- atlas texcoord  ( 8 bytes, offset 16)
+        --                                       24 bytes total
 
-    Diffuse encodes baked face brightness * AO * light as greyscale.
-    D3DRS_LIGHTING must be FALSE so the fixed-function pipeline uses this
-    value directly instead of computing per-vertex lighting.
+    All geometry is D3DPT_QUADLIST: 4 vertices per face.  The NV2A draws
+    quads natively, so this needs no index buffer.
 
-    Wireframe geometry (make_cube_wireframe) writes XYZ only -- 12 bytes
-    per vertex, separate FVF (D3DFVF_XYZ) at draw time.
+    Diffuse holds the baked face brightness.  D3DRS_LIGHTING must be FALSE.
 ---------------------------------------------------------------------------*/
 
-#define CRAFT_VERT_STRIDE   24  /* bytes per vertex, solid geometry         */
+#include <xtl.h>       /* DWORD */
+
+#define CRAFT_VERT_STRIDE   24  /* bytes per vertex                         */
 #define CRAFT_VERT_FLOATS    6  /* float-sized slots per vertex             */
-#define CRAFT_WIRE_STRIDE   12  /* bytes per vertex, wireframe              */
-#define CRAFT_WIRE_FLOATS    3  /* float-sized slots per vertex, wireframe  */
+#define CRAFT_WIRE_FLOATS    3  /* float-sized slots per wireframe vertex   */
 
-#ifdef __cplusplus
-extern "C" {
-#endif
+/* Face bits for make_cube() */
+#define FACE_LEFT    0x01   /* -X */
+#define FACE_RIGHT   0x02   /* +X */
+#define FACE_TOP     0x04   /* +Y */
+#define FACE_BOTTOM  0x08   /* -Y */
+#define FACE_FRONT   0x10   /* -Z */
+#define FACE_BACK    0x20   /* +Z */
+#define FACE_ALL     0x3F
 
-    /*  Build visible faces of a cube into *data.
-        ao[6][4] and light[6][4] are per-face per-corner ambient occlusion and
-        light values (0..1).  Both are baked into the vertex diffuse D3DCOLOR.
-        face flags (left/right/top/bottom/front/back): 1 = emit face, 0 = skip.
-        tile flags (wleft etc.): atlas tile index for each face.
-        x,y,z: block centre position.  n: half-size (normally 0.5).           */
-    void make_cube_faces(
-        float* data, float ao[6][4], float light[6][4],
-        int left, int right, int top, int bottom, int front, int back,
-        int wleft, int wright, int wtop, int wbottom, int wfront, int wback,
-        float x, float y, float z, float n);
+/* Atlas layout in video memory.  Each 16 px tile sits in a 32 px cell with
+   an 8 px clamped gutter, so bilinear filtering and mipmaps never pick up
+   the neighbouring tile.                                                   */
+#define ATLAS_SIZE     512
+#define ATLAS_CELL      32
+#define ATLAS_GUTTER     8
+#define ATLAS_TILE      16
+#define ATLAS_LEVELS     4
 
-    /*  Convenience wrapper -- looks up per-face tile indices from blocks[w].  */
-    void make_cube(
-        float* data, float ao[6][4], float light[6][4],
-        int left, int right, int top, int bottom, int front, int back,
-        float x, float y, float z, float n, int w);
+/* Texture coordinates of a tile.  v0 is the bottom edge of the artwork.    */
+void atlas_uv(int tile, float* u0, float* v0, float* u1, float* v1);
 
-    /*  Cross-billboard plant geometry (grass, flowers).
-        ao, light: single values applied to all vertices.
-        rotation: Y-axis rotation in degrees.                                  */
-    void make_plant(
-        float* data, float ao, float light,
-        float px, float py, float pz, float n, int w, float rotation);
+/* Writes the faces selected by the FACE_* mask, 4 vertices each.  (x,y,z) is
+   the block centre and n is the half size.  Returns the vertex count.
+   colors holds 4 vertex colours for each selected face, in order.  Pass NULL
+   for plain face shading.                                                  */
+int  make_cube(float* data, int faces,
+    float x, float y, float z, float n, int w, const DWORD* colors);
 
-    /*  Axis-aligned wireframe box for block selection highlight.
-        Writes 24 XYZ vertices (12 edges x 2).  No diffuse, no UV.            */
-    void make_cube_wireframe(
-        float* data, float x, float y, float z, float n);
+/* Atlas tile of one face of a cube block */
+int  cube_tile(int w, int face);
 
-#ifdef __cplusplus
-}
-#endif
+/* A box of any size.  lo and hi are in sixteenths of the cell, measured from
+   its lower corner, and the texture is cut to match.  faces as for
+   make_cube().  tile and colors hold 6 entries, one per face, in FACE_ order.
+   Returns the vertex count.                                                */
+int  make_box(float* data, int faces, float x, float y, float z,
+    const unsigned char* lo, const unsigned char* hi,
+    const unsigned char* tile, const DWORD* colors);
+
+/* Corner signs (x,y,z as -1 or 1) of a face's vertex.  face is a bit number. */
+const signed char* cube_corner(int face, int vertex);
+
+/* Brightness of a face, 0 to 255.                                          */
+int  cube_shade(int face, int w);
+
+/* Writes two crossed quads (8 vertices).  Draw with culling off.
+   rotation is an index from 0 to 15.  color is the light on the plant.     */
+int  make_plant(float* data, float x, float y, float z, float n,
+    int w, int rotation, DWORD color);
+
+/* 24 XYZ vertices (12 lines) for the block selection box.                  */
+void make_cube_wireframe(float* data, float x, float y, float z, float n);
 
 #endif /* _cube_h_ */

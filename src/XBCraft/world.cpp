@@ -1,38 +1,80 @@
 /*---------------------------------------------------------------------------
-    CraftXB - world.c
-    Procedural terrain generation.
+    XbCraft - world.cpp
+    Procedural terrain generation, from the original Craft create_world().
 
-    C89 cleanup from original Craft:
-      - All for-loop variable declarations hoisted to function scope
-      - int flag, x, z, mh, h, w, t, y, ok, ox, oz, d all declared upfront
-      - Inner 'w' (flower tile) renamed to 'fw' to eliminate shadow of
-        outer 'w' (block type); original silently re-declared w in the
-        inner if block which is undefined behaviour in C89
-      - All double literals replaced with float (0.01f, 0.1f, 0.05f etc.)
-      - Explicit (int) casts on float-to-int terrain height conversions
-    Logic is identical to the original.
+    Creative terrain is block-for-block identical to v1.1.  Survival uses the
+    same heights, trees, and plants, with layers under the surface.
+
+    The original also emitted a one-block border with negative block types.
+    Chunks are now meshed only when their neighbours are loaded, so the
+    border is not needed.
 ---------------------------------------------------------------------------*/
 
 #include "config.h"
 #include "noise.h"
+#include "item.h"
 #include "world.h"
 
-void create_world(int p, int q, world_func func, void* arg)
+static unsigned int s_ore_seed = 0;
+static int          s_generation = WORLD_GEN_LATEST;
+
+void world_generation(int generation) { s_generation = generation; }
+
+void world_seed(int seed_value)
 {
-    int pad = 1;
+    seed((unsigned int)seed_value);
+    s_ore_seed = (unsigned int)seed_value * 2654435761u;
+}
+
+static unsigned int OreHash(int x, int y, int z)
+{
+    unsigned int h = s_ore_seed;
+    h ^= (unsigned int)x * 73856093u;
+    h ^= (unsigned int)y * 19349663u;
+    h ^= (unsigned int)z * 83492791u;
+    h ^= h >> 15; h *= 2246822519u;
+    h ^= h >> 13; h *= 3266489917u;
+    h ^= h >> 16;
+    return h;
+}
+
+/* Ore comes in 2x2x2 veins, with about a quarter of each vein missing.     */
+static int StoneOrOre(int x, int y, int z)
+{
+    unsigned int roll = OreHash(x >> 1, y >> 1, z >> 1) % 1000u;
+    int w = STONE;
+    if (roll < 22u) w = COAL_ORE;
+    else if (roll < 36u && y < 26) w = IRON_ORE;
+    if (w != STONE && (OreHash(x, y + 1024, z) & 3u) == 0u) w = STONE;
+    return w;
+}
+
+static int SurvivalBlock(int x, int y, int z, int h, int surface)
+{
+    int depth = h - 1 - y;              /* 0 = surface                      */
+    if (y == 0)      return DARK_STONE; /* bedrock: cannot be broken        */
+    if (depth == 0)  return surface;
+    if (depth <= 3)  return (surface == SAND) ? SAND : DIRT;
+    return StoneOrOre(x, y, z);
+}
+
+int world_is_cold(int x, int z)
+{
+    return simplex2(x * 0.004f + 500.0f, z * 0.004f - 300.0f, 2, 0.5f, 2) > 0.68f;
+}
+
+void create_world_columns(int p, int q, int dx0, int dx1, int survival,
+    world_func func, void* arg)
+{
     int dx, dz;
-    int flag, x, z, mh, h, w, t;
-    int y, ok, ox, oz, d, fw;
+    int x, z, mh, h, w, t;
+    int y, ox, oz, d, fw, lakes = s_generation >= WORLD_GEN_LAKES;
     float f, g;
 
-    for (dx = -pad; dx < CHUNK_SIZE + pad; dx++)
+    for (dx = dx0; dx < dx1; dx++)
     {
-        for (dz = -pad; dz < CHUNK_SIZE + pad; dz++)
+        for (dz = 0; dz < CHUNK_SIZE; dz++)
         {
-            flag = 1;
-            if (dx < 0 || dz < 0 || dx >= CHUNK_SIZE || dz >= CHUNK_SIZE)
-                flag = -1;
-
             x = p * CHUNK_SIZE + dx;
             z = q * CHUNK_SIZE + dz;
 
@@ -40,40 +82,55 @@ void create_world(int p, int q, world_func func, void* arg)
             g = simplex2(-x * 0.01f, -z * 0.01f, 2, 0.9f, 2);
             mh = (int)(g * 32) + 16;
             h = (int)(f * (float)mh);
-            w = 1;
-            t = 12;
+            w = GRASS;
+            t = SHORE_Y;
 
             if (h <= t)
             {
-                h = t;
-                w = 2;
+                /* Low ground is a beach, or the bed of a lake             */
+                if (!lakes) h = t;
+                else if (h < t - 8) h = t - 8;
+                w = SAND;
+            }
+            else if (lakes && world_is_cold(x, z))
+                w = SNOW;
+
+            /* Terrain column */
+            if (survival)
+            {
+                for (y = 0; y < h; y++)
+                    func(x, y, z, SurvivalBlock(x, y, z, h, w), arg);
+            }
+            else
+            {
+                for (y = 0; y < h; y++)
+                    func(x, y, z, w, arg);
             }
 
-            /* Sand and grass terrain column */
-            for (y = 0; y < h; y++)
-                func(x, y, z, w * flag, arg);
+            if (w == SAND)
+                for (y = h; y <= WATER_TOP; y++) func(x, y, z, WATER, arg);
 
-            if (w == 1)
+            if (w == GRASS || w == SNOW)
             {
                 /* Grass tufts */
-                if (simplex2(-x * 0.1f, z * 0.1f, 4, 0.8f, 2) > 0.6f)
-                    func(x, h, z, 17 * flag, arg);
+                if (w == GRASS &&
+                    simplex2_above(-x * 0.1f, z * 0.1f, 4, 0.8f, 2, 0.6f))
+                    func(x, h, z, TALL_GRASS, arg);
 
-                /* Flowers -- fw replaces the original inner 'w' shadow */
-                if (simplex2(x * 0.05f, -z * 0.05f, 4, 0.8f, 2) > 0.7f)
+                /* Flowers */
+                if (w == GRASS &&
+                    simplex2_above(x * 0.05f, -z * 0.05f, 4, 0.8f, 2, 0.7f))
                 {
                     fw = 18 + (int)(simplex2(
                         x * 0.1f, z * 0.1f, 4, 0.8f, 2) * 7);
-                    func(x, h, z, fw * flag, arg);
+                    if (fw > BLUE_FLOWER) fw = BLUE_FLOWER;
+                    func(x, h, z, fw, arg);
                 }
 
-                /* Trees */
-                ok = 1;
-                if (dx - 4 < 0 || dz - 4 < 0 ||
-                    dx + 4 >= CHUNK_SIZE || dz + 4 >= CHUNK_SIZE)
-                    ok = 0;
-
-                if (ok && simplex2((float)x, (float)z, 6, 0.5f, 2) > 0.84f)
+                /* Trees, kept 4 blocks away from chunk edges */
+                if (dx - 4 >= 0 && dz - 4 >= 0 &&
+                    dx + 4 < CHUNK_SIZE && dz + 4 < CHUNK_SIZE &&
+                    simplex2_above((float)x, (float)z, 6, 0.5f, 2, 0.84f))
                 {
                     /* Leaf sphere */
                     for (y = h + 3; y < h + 8; y++)
@@ -85,22 +142,22 @@ void create_world(int p, int q, world_func func, void* arg)
                                 d = (ox * ox) + (oz * oz) +
                                     (y - (h + 4)) * (y - (h + 4));
                                 if (d < 11)
-                                    func(x + ox, y, z + oz, 15, arg);
+                                    func(x + ox, y, z + oz, LEAVES, arg);
                             }
                         }
                     }
                     /* Trunk */
                     for (y = h; y < h + 7; y++)
-                        func(x, y, z, 5, arg);
+                        func(x, y, z, WOOD, arg);
                 }
             }
 
-            /* Clouds -- always generated, rendering gated by g_show_clouds */
+            /* Clouds -- always generated; g_show_clouds gates rendering */
             for (y = 64; y < 72; y++)
             {
-                if (simplex3(
-                    x * 0.01f, y * 0.1f, z * 0.01f, 8, 0.5f, 2) > 0.75f)
-                    func(x, y, z, 16 * flag, arg);
+                if (simplex3_above(
+                    x * 0.01f, y * 0.1f, z * 0.01f, 8, 0.5f, 2, 0.75f))
+                    func(x, y, z, CLOUD, arg);
             }
         }
     }

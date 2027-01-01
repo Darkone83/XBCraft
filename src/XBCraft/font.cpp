@@ -1,270 +1,75 @@
 /*---------------------------------------------------------------------------
-    ScorchedXB - font.cpp
-    5x7 bitmap font renderer adapted from XbDiag.
-
-    Glyph data, SD readability improvements, and rendering logic ported
-    directly from XbDiag font.cpp.  Wrapped in the Font_* API used by
-    ui.cpp so the rest of the codebase sees no difference.
-
-    Scale = uHeightPx / 7.0f.  At uHeightPx=28, scale=4 -> each bitmap
-    dot is a 4x4 pixel quad.  At uHeightPx=48, scale~6.86 -> ~7px dots.
-
-    No textures, no atlas, no external libs.  Pure DrawPrimitiveUP quads.
+    XbCraft - font.cpp
+    Text from a baked glyph atlas.  See font.h.
 ---------------------------------------------------------------------------*/
 
+#include <xtl.h>
+#include <d3dx8.h>
+#include <math.h>
+#include <stdlib.h>
 #include "font.h"
+#include "font_data.h"
 #include "render.h"   /* g_pd3dDevice */
 
-/* -------------------------------------------------------------------------
-   Vertex
-------------------------------------------------------------------------- */
+#define FONT_FVF   (D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1)
+#define BATCH_MAX  128      /* glyphs per draw call                        */
 
-#define FONT_FVF  ( D3DFVF_XYZRHW | D3DFVF_DIFFUSE )
-
-typedef struct
-{
-    float x, y, z, rhw;
-    DWORD color;
-} FontVert;
-
-/* -------------------------------------------------------------------------
-   Font struct
-------------------------------------------------------------------------- */
+typedef struct { float x, y, z, rhw; DWORD color; float u, v; } FontVert;
 
 struct Font_s
 {
+    const short (*glyph)[7];
     float scale;
-    float advance;   /* design px per char at scale 1.0 */
+    float shadow;
 };
 
-/* -------------------------------------------------------------------------
-   SD mode state (module-level, matches XbDiag pattern)
-------------------------------------------------------------------------- */
+static IDirect3DTexture8* s_atlas = NULL;
+static FontVert           s_vert[BATCH_MAX * 4];
+static int                s_count = 0;
 
-static int   s_isSD = 0;
-static float s_advance = 6.0f;
-
-void Font_SetSD(int bSD)
+/* One texture for every font, made on first use and kept */
+static int LoadAtlas(void)
 {
-    s_isSD = bSD;
-    s_advance = bSD ? 6.5f : 6.0f;
-}
+    D3DLOCKED_RECT lr;
+    unsigned short* out;
+    int i, k;
 
-/* -------------------------------------------------------------------------
-   ScorchedXB Combat Stencil -- custom 5x7 glyph set.
-
-   Design language:
-     - Sharp triangular peak on A
-     - Hexagonal corners on O, C, G, D  (cut at 45 deg, tank-hatch aesthetic)
-     - Angular S (close to a mirrored Z shape)
-     - Angled-leg R (combat stance)
-     - Bold diagonal N with thick strokes top and bottom
-     - Double-peak M with cross-brace
-     - Z emphasises the diagonal slash
-     - Numbers styled as targeting-computer readouts
-     - Lowercase retained from XbDiag for readability
-------------------------------------------------------------------------- */
-
-typedef struct { char ch; unsigned char r[7]; } Glyph;
-
-static const Glyph g_font[] =
-{
-    { ' ',{0x00,0x00,0x00,0x00,0x00,0x00,0x00} },
-
-    /* ── Uppercase ── */
-    { 'A',{0x04,0x0A,0x11,0x11,0x1F,0x11,0x11} },  /* sharp peak         */
-    { 'B',{0x1E,0x11,0x11,0x1E,0x11,0x11,0x1E} },  /* symmetric bumps    */
-    { 'C',{0x0F,0x18,0x10,0x10,0x10,0x18,0x0F} },  /* hexagonal          */
-    { 'D',{0x1E,0x12,0x11,0x11,0x11,0x12,0x1E} },  /* cut corners        */
-    { 'E',{0x1F,0x10,0x10,0x1E,0x10,0x10,0x1F} },  /* equal bars         */
-    { 'F',{0x1F,0x10,0x10,0x1E,0x10,0x10,0x10} },  /* top-heavy          */
-    { 'G',{0x0F,0x10,0x10,0x17,0x11,0x19,0x0F} },  /* hexagonal, spur    */
-    { 'H',{0x11,0x11,0x11,0x1F,0x11,0x11,0x11} },  /* full crossbar      */
-    { 'I',{0x1F,0x04,0x04,0x04,0x04,0x04,0x1F} },  /* bracketed          */
-    { 'J',{0x07,0x02,0x02,0x02,0x12,0x12,0x0C} },  /* serif top, curl    */
-    { 'K',{0x11,0x12,0x14,0x18,0x14,0x12,0x11} },  /* clean diagonals    */
-    { 'L',{0x10,0x10,0x10,0x10,0x10,0x10,0x1F} },  /* strong base        */
-    { 'M',{0x11,0x1B,0x1B,0x15,0x11,0x11,0x11} },  /* double peak brace  */
-    { 'N',{0x11,0x19,0x19,0x15,0x13,0x13,0x11} },  /* bold thick strokes */
-    { 'O',{0x0E,0x1B,0x11,0x11,0x11,0x1B,0x0E} },  /* hexagonal          */
-    { 'P',{0x1E,0x11,0x11,0x1E,0x10,0x10,0x10} },  /* closed bowl        */
-    { 'Q',{0x0E,0x1B,0x11,0x11,0x15,0x12,0x0D} },  /* hexagonal, angled  */
-    { 'R',{0x1E,0x11,0x11,0x1E,0x18,0x14,0x13} },  /* angled leg         */
-    { 'S',{0x0F,0x18,0x18,0x0E,0x03,0x03,0x1E} },  /* angular S          */
-    { 'T',{0x1F,0x04,0x04,0x04,0x04,0x04,0x04} },  /* clean crossbar     */
-    { 'U',{0x11,0x11,0x11,0x11,0x11,0x11,0x0E} },  /* open base          */
-    { 'V',{0x11,0x11,0x11,0x0A,0x0A,0x0A,0x04} },  /* three-step         */
-    { 'W',{0x11,0x11,0x15,0x15,0x15,0x1B,0x11} },  /* wide double-valley */
-    { 'X',{0x11,0x0A,0x0A,0x04,0x0A,0x0A,0x11} },  /* symmetric cross    */
-    { 'Y',{0x11,0x0A,0x0A,0x04,0x04,0x04,0x04} },  /* long stem          */
-    { 'Z',{0x1F,0x01,0x02,0x04,0x08,0x10,0x1F} },  /* bold slash         */
-
-    /* ── Digits -- targeting-computer readout ── */
-    { '0',{0x0E,0x11,0x13,0x15,0x19,0x11,0x0E} },  /* crossed diagonal   */
-    { '1',{0x04,0x0C,0x04,0x04,0x04,0x04,0x0E} },  /* flag top, base     */
-    { '2',{0x0E,0x11,0x01,0x06,0x08,0x10,0x1F} },  /* hard-angle step    */
-    { '3',{0x0E,0x11,0x01,0x06,0x01,0x11,0x0E} },  /* mid-bar            */
-    { '4',{0x02,0x06,0x0A,0x12,0x1F,0x02,0x02} },  /* full crossbar      */
-    { '5',{0x1F,0x10,0x1E,0x01,0x01,0x11,0x0E} },  /* top bar, step down */
-    { '6',{0x0E,0x10,0x10,0x1E,0x11,0x11,0x0E} },  /* open top, bowl     */
-    { '7',{0x1F,0x01,0x02,0x02,0x04,0x04,0x04} },  /* stepped diagonal   */
-    { '8',{0x0E,0x11,0x11,0x0E,0x11,0x11,0x0E} },  /* symmetric bowls    */
-    { '9',{0x0E,0x11,0x11,0x0F,0x01,0x01,0x0E} },  /* closed base        */
-
-    /* ── Punctuation ── */
-    { ':',{0x00,0x06,0x06,0x00,0x06,0x06,0x00} },
-    { '.',{0x00,0x00,0x00,0x00,0x00,0x06,0x06} },
-    { ',',{0x00,0x00,0x00,0x00,0x06,0x06,0x02} },
-    { ';',{0x00,0x06,0x06,0x00,0x06,0x06,0x02} },
-    { '!',{0x04,0x04,0x04,0x04,0x04,0x00,0x04} },
-    { '?',{0x0E,0x11,0x01,0x06,0x04,0x00,0x04} },
-    { '-',{0x00,0x00,0x00,0x1F,0x00,0x00,0x00} },
-    { '_',{0x00,0x00,0x00,0x00,0x00,0x00,0x1F} },
-    { '+',{0x00,0x04,0x04,0x1F,0x04,0x04,0x00} },
-    { '=',{0x00,0x1F,0x00,0x00,0x1F,0x00,0x00} },
-    { '/',{0x01,0x01,0x02,0x04,0x08,0x10,0x10} },
-    { '\\',{0x10,0x10,0x08,0x04,0x02,0x01,0x01} },
-    { '(',{0x02,0x04,0x08,0x08,0x08,0x04,0x02} },
-    { ')',{0x08,0x04,0x02,0x02,0x02,0x04,0x08} },
-    { '[',{0x0E,0x08,0x08,0x08,0x08,0x08,0x0E} },
-    { ']',{0x0E,0x02,0x02,0x02,0x02,0x02,0x0E} },
-    { '\'',{0x04,0x04,0x04,0x00,0x00,0x00,0x00} },
-    { '"', {0x0A,0x0A,0x0A,0x00,0x00,0x00,0x00} },
-    { '#',{0x0A,0x0A,0x1F,0x0A,0x1F,0x0A,0x0A} },
-    { '%',{0x18,0x19,0x02,0x04,0x08,0x13,0x03} },
-    { '@',{0x0E,0x11,0x17,0x15,0x17,0x10,0x0E} },
-    { '<',{0x02,0x04,0x08,0x10,0x08,0x04,0x02} },
-    { '>',{0x08,0x04,0x02,0x01,0x02,0x04,0x08} },
-    { '*',{0x00,0x15,0x0E,0x1F,0x0E,0x15,0x00} },
-
-    /* ── Lowercase -- XbDiag, ascender/descender heights preserved ── */
-    { 'a',{0x00,0x00,0x0E,0x01,0x0F,0x11,0x0F} },
-    { 'b',{0x10,0x10,0x1E,0x11,0x11,0x11,0x1E} },
-    { 'c',{0x00,0x00,0x0E,0x11,0x10,0x11,0x0E} },
-    { 'd',{0x01,0x01,0x0F,0x11,0x11,0x11,0x0F} },
-    { 'e',{0x00,0x00,0x0E,0x11,0x1F,0x10,0x0E} },
-    { 'f',{0x03,0x04,0x04,0x1E,0x04,0x04,0x04} },
-    { 'g',{0x00,0x0F,0x11,0x11,0x0F,0x01,0x0E} },
-    { 'h',{0x10,0x10,0x16,0x19,0x11,0x11,0x11} },
-    { 'i',{0x00,0x04,0x00,0x0C,0x04,0x04,0x0E} },
-    { 'j',{0x00,0x02,0x00,0x06,0x02,0x12,0x0C} },
-    { 'k',{0x10,0x10,0x12,0x14,0x18,0x14,0x12} },
-    { 'l',{0x0C,0x04,0x04,0x04,0x04,0x04,0x0E} },
-    { 'm',{0x00,0x00,0x1A,0x15,0x15,0x11,0x11} },
-    { 'n',{0x00,0x00,0x16,0x19,0x11,0x11,0x11} },
-    { 'o',{0x00,0x00,0x0E,0x11,0x11,0x11,0x0E} },
-    { 'p',{0x00,0x1E,0x11,0x11,0x1E,0x10,0x10} },
-    { 'q',{0x00,0x0F,0x11,0x11,0x0F,0x01,0x01} },
-    { 'r',{0x00,0x00,0x16,0x19,0x10,0x10,0x10} },
-    { 's',{0x00,0x00,0x0E,0x10,0x0E,0x01,0x1E} },
-    { 't',{0x04,0x04,0x1E,0x04,0x04,0x04,0x03} },
-    { 'u',{0x00,0x00,0x11,0x11,0x11,0x13,0x0D} },
-    { 'v',{0x00,0x00,0x11,0x11,0x11,0x0A,0x04} },
-    { 'w',{0x00,0x00,0x11,0x11,0x15,0x1B,0x11} },
-    { 'x',{0x00,0x00,0x11,0x0A,0x04,0x0A,0x11} },
-    { 'y',{0x00,0x11,0x11,0x0A,0x04,0x04,0x08} },
-    { 'z',{0x00,0x00,0x1F,0x02,0x04,0x08,0x1F} },
-};
-
-
-
-static const int g_fontCount = (int)(sizeof(g_font) / sizeof(g_font[0]));
-
-/* -------------------------------------------------------------------------
-   Glyph lookup
-------------------------------------------------------------------------- */
-
-static const Glyph* FindGlyph(char c)
-{
-    int i;
-    for (i = 0; i < g_fontCount; ++i)
-        if (g_font[i].ch == c) return &g_font[i];
-    /* fallback: uppercase */
-    if (c >= 'a' && c <= 'z')
+    if (s_atlas) return 1;
+    if (FAILED(D3DXCreateTexture(g_pd3dDevice, FONT_ATLAS_W, FONT_ATLAS_H, 1, 0,
+        D3DFMT_A4R4G4B4, D3DPOOL_DEFAULT, &s_atlas)))
     {
-        char uc = (char)(c - 'a' + 'A');
-        for (i = 0; i < g_fontCount; ++i)
-            if (g_font[i].ch == uc) return &g_font[i];
+        s_atlas = NULL;
+        return 0;
     }
-    return &g_font[0];   /* space */
+    if (FAILED(s_atlas->LockRect(0, &lr, NULL, 0))) return 0;
+    /* White, with coverage in alpha.  The data is already swizzled.        */
+    out = (unsigned short*)lr.pBits;
+    for (i = 0; i < FONT_ATLAS_W * FONT_ATLAS_H / 8; i++)
+        for (k = 0; k < 8; k++)
+            *out++ = (unsigned short)((((FONT_BITS[i] >> (k * 4)) & 15) << 12) | 0x0FFF);
+    s_atlas->UnlockRect(0);
+    return 1;
 }
-
-/* -------------------------------------------------------------------------
-   DrawCharRaw  (no effects)
-------------------------------------------------------------------------- */
-
-/* -------------------------------------------------------------------------
-   Batched rendering -- collect all pixel quads then one DrawPrimitiveUP
-   Max: 64 chars * 35 pixels * 2 triangles * 3 verts = 13440 vertices
-------------------------------------------------------------------------- */
-
-#define FONT_BATCH_MAX  13440
-
-static FontVert s_batch[FONT_BATCH_MAX];
-static int      s_nBatch = 0;
-
-static void BatchFlush(void)
-{
-    if (s_nBatch == 0) return;
-    g_pd3dDevice->DrawPrimitiveUP(D3DPT_TRIANGLELIST,
-        s_nBatch / 3,
-        s_batch,
-        sizeof(FontVert));
-    s_nBatch = 0;
-}
-
-static void BatchQuad(float x, float y, float pw, float ph, DWORD color)
-{
-    FontVert* v;
-    if (s_nBatch + 6 > FONT_BATCH_MAX) BatchFlush();
-    v = s_batch + s_nBatch;
-
-    v[0].x = x;    v[0].y = y;    v[0].z = 0.f; v[0].rhw = 1.f; v[0].color = color;
-    v[1].x = x + pw; v[1].y = y;    v[1].z = 0.f; v[1].rhw = 1.f; v[1].color = color;
-    v[2].x = x;    v[2].y = y + ph; v[2].z = 0.f; v[2].rhw = 1.f; v[2].color = color;
-    v[3].x = x + pw; v[3].y = y;    v[3].z = 0.f; v[3].rhw = 1.f; v[3].color = color;
-    v[4].x = x + pw; v[4].y = y + ph; v[4].z = 0.f; v[4].rhw = 1.f; v[4].color = color;
-    v[5].x = x;    v[5].y = y + ph; v[5].z = 0.f; v[5].rhw = 1.f; v[5].color = color;
-    s_nBatch += 6;
-}
-
-static void DrawCharRaw(float x, float y, char c, float scale, DWORD color)
-{
-    const Glyph* g = FindGlyph(c);
-    float pw = scale;
-    float ph = s_isSD ? scale * 1.5f : scale;
-    int   row, col;
-
-    for (row = 0; row < 7; ++row)
-    {
-        unsigned char bits = g->r[row];
-        for (col = 0; col < 5; ++col)
-        {
-            if ((bits >> (4 - col)) & 1)
-                BatchQuad(x + col * pw, y + row * scale, pw, ph, color);
-        }
-    }
-}
-
-/* -------------------------------------------------------------------------
-   DrawCharWithShadow
-------------------------------------------------------------------------- */
-
-/* -------------------------------------------------------------------------
-   Font public API
-------------------------------------------------------------------------- */
 
 Font* Font_Load(const char* pszPath, unsigned uHeightPx)
 {
-    Font* pFont;
+    Font* f;
+    int   i, best = 0;
+    float want = (float)uHeightPx;
     (void)pszPath;
 
-    pFont = (Font*)malloc(sizeof(Font));
-    if (!pFont) return NULL;
-
-    pFont->scale = (float)uHeightPx / 7.0f;
-    pFont->advance = s_advance;
-    return pFont;
+    if (!LoadAtlas()) return NULL;
+    f = (Font*)malloc(sizeof(Font));
+    if (!f) return NULL;
+    /* The closest size, and the larger one if in doubt                     */
+    for (i = 1; i < FONT_SIZES; i++)
+        if (fabsf((float)FONT_CAP[i] - want) <= fabsf((float)FONT_CAP[best] - want))
+            best = i;
+    f->glyph = FONT_GLYPH + best * FONT_COUNT;
+    f->scale = want / (float)FONT_CAP[best];
+    if (f->scale > 0.92f && f->scale < 1.09f) f->scale = 1.0f;
+    f->shadow = want < 12.0f ? 1.0f : (float)(int)(want / 12.0f + 0.5f);
+    return f;
 }
 
 void Font_Free(Font* pFont)
@@ -272,73 +77,108 @@ void Font_Free(Font* pFont)
     if (pFont) free(pFont);
 }
 
+static const short* Glyph(const Font* f, char c)
+{
+    int i = (unsigned char)c - FONT_FIRST;
+    return f->glyph[(i < 0 || i >= FONT_COUNT) ? 0 : i];
+}
+
+static void Flush(void)
+{
+    if (!s_count) return;
+    g_pd3dDevice->DrawPrimitiveUP(D3DPT_QUADLIST, (UINT)s_count, s_vert,
+        sizeof(FontVert));
+    s_count = 0;
+}
+
+static void Pass(const Font* f, const char* p, float x, float y, DWORD color)
+{
+    for (; *p; p++)
+    {
+        const short* g = Glyph(f, *p);
+        if (g[2] > 0)
+        {
+            FontVert* v = s_vert + s_count * 4;
+            float x0 = x + (float)g[4] * f->scale, y0 = y + (float)g[5] * f->scale;
+            float x1, y1, u0, v0, u1, v1;
+            int   i;
+            /* Whole pixels keep 1:1 glyphs sharp.  Pixel centres are on
+               whole coordinates, hence the half.                           */
+            x0 = floorf(x0 + 0.5f) - 0.5f;
+            y0 = floorf(y0 + 0.5f) - 0.5f;
+            x1 = x0 + (float)g[2] * f->scale;
+            y1 = y0 + (float)g[3] * f->scale;
+            u0 = (float)g[0] / (float)FONT_ATLAS_W;
+            v0 = (float)g[1] / (float)FONT_ATLAS_H;
+            u1 = (float)(g[0] + g[2]) / (float)FONT_ATLAS_W;
+            v1 = (float)(g[1] + g[3]) / (float)FONT_ATLAS_H;
+            v[0].x = x0; v[0].y = y0; v[0].u = u0; v[0].v = v0;
+            v[1].x = x1; v[1].y = y0; v[1].u = u1; v[1].v = v0;
+            v[2].x = x1; v[2].y = y1; v[2].u = u1; v[2].v = v1;
+            v[3].x = x0; v[3].y = y1; v[3].u = u0; v[3].v = v1;
+            for (i = 0; i < 4; i++)
+            {
+                v[i].z = 0.0f;
+                v[i].rhw = 1.0f;
+                v[i].color = color;
+            }
+            if (++s_count == BATCH_MAX) Flush();
+        }
+        x += (float)g[6] * (1.0f / 16.0f) * f->scale;
+    }
+}
+
 void Font_Draw(Font* pFont, const char* pszText, float x, float y, DWORD color)
 {
-    float       cx;
-    float       advance;
-    const char* p;
+    DWORD alpha = color >> 24;
+    DWORD filter;
 
-    if (!pFont || !pszText) return;
+    if (!pFont || !pszText || !alpha) return;
+    filter = pFont->scale == 1.0f ? D3DTEXF_POINT : D3DTEXF_LINEAR;
 
-    g_pd3dDevice->SetTexture(0, NULL);
+    /* Do not rely on what the caller drew last                             */
+    g_pd3dDevice->SetTexture(0, s_atlas);
+    g_pd3dDevice->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+    g_pd3dDevice->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
+    g_pd3dDevice->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_MODULATE);
+    g_pd3dDevice->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
+    g_pd3dDevice->SetTextureStageState(0, D3DTSS_ALPHAARG2, D3DTA_DIFFUSE);
+    g_pd3dDevice->SetTextureStageState(0, D3DTSS_MAGFILTER, filter);
+    g_pd3dDevice->SetTextureStageState(0, D3DTSS_MINFILTER, filter);
+    g_pd3dDevice->SetTextureStageState(0, D3DTSS_MIPFILTER, D3DTEXF_NONE);
     g_pd3dDevice->SetVertexShader(FONT_FVF);
     g_pd3dDevice->SetRenderState(D3DRS_ZENABLE, FALSE);
     g_pd3dDevice->SetRenderState(D3DRS_LIGHTING, FALSE);
     g_pd3dDevice->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+    g_pd3dDevice->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+    g_pd3dDevice->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+    g_pd3dDevice->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
+    g_pd3dDevice->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
 
-    /* Shadow pass (batched into one draw call) */
-    if (s_isSD)
-    {
-        g_pd3dDevice->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
-        g_pd3dDevice->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
-        g_pd3dDevice->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
-        cx = x; advance = s_advance * pFont->scale;
-        for (p = pszText; *p; ++p)
-        {
-            float off = pFont->scale * 1.5f;
-            DrawCharRaw(cx + off, y + off, *p, pFont->scale, D3DCOLOR_ARGB(160, 0, 0, 0));
-            cx += advance;
-        }
-        BatchFlush();
-        g_pd3dDevice->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
-    }
-    else
-    {
-        cx = x; advance = s_advance * pFont->scale;
-        for (p = pszText; *p; ++p)
-        {
-            DrawCharRaw(cx + pFont->scale * 0.9f, y + pFont->scale * 0.9f,
-                *p, pFont->scale, D3DCOLOR_XRGB(0, 0, 0));
-            cx += advance;
-        }
-        BatchFlush();
-    }
+    Pass(pFont, pszText, x + pFont->shadow, y + pFont->shadow,
+        (alpha * 200 / 255) << 24);
+    Pass(pFont, pszText, x, y, color);
+    Flush();
 
-    /* Main text pass (batched into one draw call) */
-    cx = x; advance = s_advance * pFont->scale;
-    for (p = pszText; *p; ++p)
-    {
-        DrawCharRaw(cx, y, *p, pFont->scale, color);
-        cx += advance;
-    }
-    BatchFlush();
-
-    /* Restore */
+    g_pd3dDevice->SetTexture(0, NULL);
+    g_pd3dDevice->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+    g_pd3dDevice->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
+    g_pd3dDevice->SetTextureStageState(0, D3DTSS_MAGFILTER, D3DTEXF_LINEAR);
+    g_pd3dDevice->SetTextureStageState(0, D3DTSS_MINFILTER, D3DTEXF_LINEAR);
     g_pd3dDevice->SetRenderState(D3DRS_ZENABLE, TRUE);
     g_pd3dDevice->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
 }
 
 float Font_Width(Font* pFont, const char* pszText)
 {
-    int         len = 0;
-    const char* p;
+    int w = 0;
     if (!pFont || !pszText) return 0.0f;
-    for (p = pszText; *p; ++p) len++;
-    return (float)len * s_advance * pFont->scale;
+    for (; *pszText; pszText++) w += Glyph(pFont, *pszText)[6];
+    return (float)w * (1.0f / 16.0f) * pFont->scale;
 }
 
 float Font_Height(Font* pFont)
 {
-    if (!pFont) return 0.0f;
-    return 7.0f * pFont->scale;
+    return pFont ? (float)FONT_CAP[(pFont->glyph - FONT_GLYPH) / FONT_COUNT] *
+        pFont->scale : 0.0f;
 }

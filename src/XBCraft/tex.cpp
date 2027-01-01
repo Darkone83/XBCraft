@@ -5,12 +5,12 @@
     Preload system
     --------------
     Tex_PreloadQueue / Tex_PreloadStart / Tex_PreloadFinish hide disk I/O
-    behind the intro video:
+    behind other startup work:
 
         Tex_PreloadQueue( "D:\\tex\\splash.dds" );
         Tex_PreloadQueue( "D:\\tex\\ui.dds"     );
         Tex_PreloadStart();                    // spawns background read thread
-        Video_PlayBlocking( "D:\\xmv\\Intro.xmv" );
+        ... other setup ...
         Tex_PreloadFinish();                   // waits; data already in RAM
         UI_Init();          // Tex_Load hits the cache -- D3D creation only,
                             // no disk I/O, no wait
@@ -29,6 +29,8 @@
 #include <d3dx8.h>
 #include "tex.h"
 #include "render.h"
+#include <stdlib.h>
+#include <string.h>
 
 /* -------------------------------------------------------------------------
    Textured vertex
@@ -147,28 +149,73 @@ void Tex_PreloadFinish(void)
    Falls back to D3DXCreateTextureFromFile if not preloaded.
 ------------------------------------------------------------------------- */
 
+
+/* Create a texture from a DDS file in memory.  A DXT1 file with power-of-two
+   sides is copied straight into the texture.  D3DX handles anything else, but
+   it is slow: it rescales the image to power-of-two sides, builds mipmaps,
+   and compresses it all again on the CPU.                                  */
+static IDirect3DTexture8* CreateFromDDS(const BYTE* pData, DWORD dwSize)
+{
+    IDirect3DTexture8* pTex = NULL;
+    D3DLOCKED_RECT     lr;
+    DWORD              w, h, row, y;
+
+    if (dwSize > 128 && pData[0] == 'D' && pData[1] == 'D' && pData[2] == 'S' &&
+        pData[84] == 'D' && pData[85] == 'X' && pData[86] == 'T' && pData[87] == '1')
+    {
+        memcpy(&h, pData + 12, 4);
+        memcpy(&w, pData + 16, 4);
+        row = w * 2;                    /* 8 bytes per 4x4 block            */
+        if (w >= 4 && h >= 4 && w <= 2048 && h <= 2048 &&
+            (w & (w - 1)) == 0 && (h & (h - 1)) == 0 &&
+            dwSize >= 128 + row * (h / 4) &&
+            SUCCEEDED(D3DXCreateTexture(g_pd3dDevice, w, h, 1, 0,
+                D3DFMT_DXT1, D3DPOOL_DEFAULT, &pTex)))
+        {
+            if (SUCCEEDED(pTex->LockRect(0, &lr, NULL, 0)))
+            {
+                for (y = 0; y < h / 4; y++)
+                    memcpy((BYTE*)lr.pBits + y * lr.Pitch,
+                        pData + 128 + y * row, row);
+                pTex->UnlockRect(0);
+                return pTex;
+            }
+            pTex->Release();
+            pTex = NULL;
+        }
+    }
+    D3DXCreateTextureFromFileInMemory(g_pd3dDevice, pData, dwSize, &pTex);
+    return pTex;
+}
+
 IDirect3DTexture8* Tex_Load(const char* pszPath)
 {
     IDirect3DTexture8* pTex = NULL;
+    HANDLE             hFile;
+    BYTE*              pData = NULL;
+    DWORD              dwSize, dwRead = 0;
     int                i;
 
     for (i = 0; i < s_nCacheCount; i++)
     {
-        if (s_cache[i].bReady && PathEq(s_cache[i].szPath, pszPath))
-        {
-            D3DXCreateTextureFromFileInMemory(g_pd3dDevice,
-                s_cache[i].pData,
-                s_cache[i].dwSize,
-                &pTex);
-            free(s_cache[i].pData);
-            s_cache[i].pData = NULL;
-            s_cache[i].bReady = 0;
-            return pTex;
-        }
+        if (!s_cache[i].bReady || !PathEq(s_cache[i].szPath, pszPath)) continue;
+        pTex = CreateFromDDS(s_cache[i].pData, s_cache[i].dwSize);
+        free(s_cache[i].pData);
+        s_cache[i].pData = NULL;
+        s_cache[i].bReady = 0;
+        return pTex;
     }
 
     /* Not preloaded -- synchronous fallback */
-    D3DXCreateTextureFromFile(g_pd3dDevice, pszPath, &pTex);
+    hFile = CreateFile(pszPath, GENERIC_READ, FILE_SHARE_READ,
+        NULL, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+    if (hFile == INVALID_HANDLE_VALUE) return NULL;
+    dwSize = GetFileSize(hFile, NULL);
+    if (dwSize && dwSize != 0xFFFFFFFF) pData = (BYTE*)malloc(dwSize);
+    if (pData && ReadFile(hFile, pData, dwSize, &dwRead, NULL) && dwRead == dwSize)
+        pTex = CreateFromDDS(pData, dwSize);
+    CloseHandle(hFile);
+    if (pData) free(pData);
     return pTex;
 }
 

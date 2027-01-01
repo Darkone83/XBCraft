@@ -2,10 +2,9 @@
 #define _menu_h_
 
 #include <xtl.h>
-#include "map.h"
 
 /* Build version -- shown on title screen */
-#define XBCRAFT_VERSION  "v1.1"
+#define XBCRAFT_VERSION  "v1.8"
 
 /* Action codes returned by update functions */
 #define MENU_ACTION_NONE      0
@@ -43,12 +42,13 @@ void Menu_VersionDraw(void);   /* version string, lower-right */
 void Menu_MainUpdate(WORD pressed);
 int  Menu_PauseUpdate(WORD pressed);
 int  Menu_SettingsUpdate(WORD pressed);  /* returns 1 when done/back */
-int  Menu_HelpUpdate(WORD pressed);      /* returns 1 when done/back */
+int  Menu_HelpUpdate(WORD pressed);      /* 1 = back, 2 = recipe guide */
 int  Menu_ModeSelectUpdate(WORD pressed);/* returns MODESEL_* code   */
 int  Menu_MainAction(void);
 
 /* Pause open -- resets selection */
 void Menu_PauseOpen(void);
+void Menu_SettingsOpen(void);
 void Menu_ModeSelectOpen(void);          /* resets highlight to Creative */
 int  Menu_SettingsActive(void);
 

@@ -6,9 +6,9 @@
     DDS texture loading with background preload cache.
 
     Usage:
-        Tex_PreloadQueue("D:\\tex\\ui.dds");   // queue before video
+        Tex_PreloadQueue("D:\\tex\\ui.dds");   // queue first
         Tex_PreloadStart();                     // start background thread
-        Video_PlayBlocking(...);                // video plays during load
+        ... other setup ...
         Tex_PreloadFinish();                    // wait for reads to finish
         pTex = Tex_Load("D:\\tex\\ui.dds");    // instant -- hits cache
 ---------------------------------------------------------------------------*/
@@ -16,7 +16,7 @@
 #include <xtl.h>
 
 /* -------------------------------------------------------------------------
-   Preload system -- hides disk I/O behind intro video
+   Preload system -- hides disk I/O behind other startup work
 ------------------------------------------------------------------------- */
 void Tex_PreloadQueue(const char* pszPath);
 void Tex_PreloadStart(void);

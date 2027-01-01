@@ -1,0 +1,103 @@
+# name            source                  seconds  level in dB  [fade in seconds]
+# Names must match the order in src/XBCraft/sound.h
+
+# Steps
+step_grass1       footstep_grass_000        0.30  -8
+step_grass2       footstep_grass_001        0.30  -8
+step_grass3       footstep_grass_002        0.30  -8
+step_soft1        footstep_snow_000         0.30  -8
+step_soft2        footstep_snow_001         0.30  -8
+step_soft3        footstep_snow_002         0.30  -8
+step_stone1       footstep_concrete_000     0.25  -8
+step_stone2       footstep_concrete_001     0.25  -8
+step_stone3       footstep_concrete_002     0.25  -8
+step_wood1        footstep_wood_000         0.30  -8
+step_wood2        footstep_wood_001         0.30  -8
+step_wood3        footstep_wood_002         0.30  -8
+
+# Digging, while a block is being mined
+dig_dirt1         leaves-1                  0.25  -4
+dig_dirt2         leaves-3                  0.25  -4
+dig_stone1        impactMining_000          0.35  -3
+dig_stone2        impactMining_001          0.35  -3
+dig_stone3        impactMining_002          0.35  -3
+dig_wood1         wood_chop-2               0.30  -3
+dig_wood2         wood_chop-3               0.30  -3
+dig_wood3         wood_chop-4               0.30  -3
+
+# A block breaks or is placed
+break_dirt        dig-1                     0.45   0
+break_stone       impactMining_003          0.60   0
+break_wood        impactPlank_medium_000    0.50   0
+break_glass       impactGlass_medium_000    0.55  -1
+place_dirt        impactSoft_medium_001     0.20  -2
+place_stone       impactSoft_medium_003     0.20  -1
+place_wood        impactWood_medium_000     0.30  -3
+
+# Fighting and the player
+swing1            whoosh-2                  0.15  -7
+swing2            whoosh-5                  0.18  -7
+hit1              impactPunch_medium_000    0.35  -2
+hit2              impactPunch_medium_001    0.35  -2
+hurt              impactPunch_heavy_000     0.45   0
+gasp1             gasp-1                    0.60  -4
+gasp2             gasp-2                    0.60  -4
+land              impactSoft_heavy_000      0.35  -3
+tool_break        twig_snap-1               0.35   0
+eat1              eat-1                     0.60  -4
+eat2              eat-4                     0.70  -4
+pickup            pop-2                     0.20  -6
+
+# Menus
+ui_move           tick_001                  0.08 -12
+ui_select         click_002                 0.10  -9
+ui_back           back_001                  0.12 -10
+ui_open           bookOpen                  0.35  -8
+craft             hammer-2                  0.25  -4
+ui_error          error_004                 0.15 -10
+goal              confirmation_002          0.60  -7
+
+# Mobs
+pig1              pig-2                     1.00  -3
+pig2              pig-3                     1.00  -3
+pig3              pig-4                     1.00  -3
+sheep1            sheep-1                   1.00  -3
+sheep2            sheep-2                   0.90  -3
+sheep3            sheep-3                   0.80  -3
+chicken1          chicken-1                 1.20  -5
+chicken2          chicken-2                 1.10  -5
+chicken3          chicken-3                 1.20  -5
+ghoul1            zombie-1                  1.60  -2
+ghoul2            zombie-2                  1.50  -2
+ghoul3            zombie-4                  0.85  -2
+ghoul_hurt        zombie-5                  0.70  -1
+crawler1          hiss-1                    0.85  -6
+crawler2          hiss-2                    0.90  -6
+crawler_hurt      squish-3                  0.35  -3
+spitter1          frog-1                    0.85  -3
+spitter2          frog-2                    1.10  -3
+spitter_hurt      frog-4                    0.23  -2
+spit              squish-1                  0.33  -3
+splat             squish-2                  0.50  -3
+
+# The world
+bird1             bird-4                    1.75 -14
+bird2             bird-5                    2.20 -14
+cricket           crickets-1                2.20 -15
+
+# Added in v1.7
+door_open         doorOpen_1                0.50  -3
+door_close        doorClose_1               0.40  -3
+chest_open        creak1                    0.45  -6
+splash            splash-1                  0.80  -4
+swim              swim-1                    0.60  -9
+bucket            pour-1                    0.80  -5
+bow               arrow-1                   0.40  -4
+arrow_hit         arrow-2                   0.30  -4
+plant             leaves-3                  0.30  -5
+heal              cloth1                    0.50  -4
+sleep             confirmation_004          0.60  -7
+
+# Added in v1.8.  Rain restarts every 3.3 s (RAIN_LOOP in weather.cpp).
+rain              rain-2                    4.00 -11   0.7
+thunder           thunder-1                 3.60  -1

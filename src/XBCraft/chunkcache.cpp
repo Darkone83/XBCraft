@@ -17,9 +17,11 @@
 #include <string.h>
 
 #include "chunkcache.h"
-#include "map.h"
+#include "grid.h"
 #include "config.h"
 #include "util.h"
+#include "item.h"
+#include "stream.h"
 
 /* =========================================================================
    File format constants
@@ -44,13 +46,16 @@ typedef struct {
 
 #define CC_ENTRY_SIZE   16          /* must match sizeof(CCEntry)          */
 #define CC_ENTRY_OCCUPIED  0x01
+#define CC_ENTRY_PADDED    0x02     /* data area is rounded up to CC_ALIGN */
 
-/* Index capacity -- power of 2 for hash masking                          */
-#define CC_INDEX_CAP_64MB   256
-#define CC_INDEX_CAP_128MB  512
+/* Data areas are padded so that an edited chunk usually fits back into its
+   old place instead of being appended to the file again.                  */
+#define CC_ALIGN        4096
 
-/* Maximum RLE output for one chunk                                        */
-#define CC_RLE_MAX  (2 * CHUNK_SIZE * CHUNK_SIZE * WORLD_Y_MAX)
+/* Index capacity for new files -- power of 2 for hash masking.  Files from
+   v1.1 keep the 256 or 512 slots recorded in their header.                */
+#define CC_INDEX_CAP    2048
+#define CC_INDEX_MAX    65536
 
 /* Save file constants                                                     */
 #define CS_MAGIC_0  'C'
@@ -70,6 +75,8 @@ static int     s_index_cap = 0;    /* number of index slots            */
 static int     s_chunk_count = 0;    /* entries written                  */
 static int     s_data_start = 0;    /* byte offset of data section      */
 static int     s_next_offset = 0;    /* next free byte in data section   */
+static void    cc_finish_writes(int keep);
+static CCEntry* s_index = NULL;      /* RAM copy of the on-disk index    */
 
 /* =========================================================================
    Internal helpers -- file I/O
@@ -99,9 +106,8 @@ static int cc_write(const void* buf, int size)
    Header read / write
 ========================================================================= */
 
-static int cc_write_header(void)
+static void cc_fill_header(unsigned char* hdr)
 {
-    unsigned char hdr[CC_HEADER_SIZE];
     int ver = CC_VERSION;
     memset(hdr, 0, CC_HEADER_SIZE);
     hdr[0] = CC_MAGIC_0; hdr[1] = CC_MAGIC_1;
@@ -112,6 +118,12 @@ static int cc_write_header(void)
     memcpy(hdr + 16, &s_index_cap, 4);
     memcpy(hdr + 20, &s_data_start, 4);
     memcpy(hdr + 24, &s_next_offset, 4);
+}
+
+static int cc_write_header(void)
+{
+    unsigned char hdr[CC_HEADER_SIZE];
+    cc_fill_header(hdr);
     if (!cc_seek(0)) return 0;
     return cc_write(hdr, CC_HEADER_SIZE);
 }
@@ -154,33 +166,25 @@ static int cc_hash(int p, int q)
 }
 
 /* Find index slot for (p,q).  Returns slot index, or -1 if not found.
-   Also returns first empty slot seen via *empty_slot (-1 if none).        */
+   Also returns first empty slot seen via *empty_slot (-1 if none).
+   Works on the RAM copy, so a miss costs no disk access.                  */
 static int cc_find_slot(int p, int q, int* empty_slot)
 {
-    int start;
-    int i;
-    CCEntry e;
+    int start, i;
     *empty_slot = -1;
+    if (!s_index) return -1;
     start = cc_hash(p, q);
     for (i = 0; i < s_index_cap; i++)
     {
         int slot = (start + i) & (s_index_cap - 1);
-        if (!cc_seek(cc_slot_offset(slot))) return -1;
-        if (!cc_read(&e, CC_ENTRY_SIZE))    return -1;
-        if (!(e.flags & CC_ENTRY_OCCUPIED))
+        if (!(s_index[slot].flags & CC_ENTRY_OCCUPIED))
         {
-            if (*empty_slot == -1) *empty_slot = slot;
-            return -1;  /* not found, empty slot recorded                  */
+            *empty_slot = slot;
+            return -1;
         }
-        if ((int)e.p == p && (int)e.q == q) return slot;
+        if ((int)s_index[slot].p == p && (int)s_index[slot].q == q) return slot;
     }
     return -1;  /* table full, not found                                   */
-}
-
-static int cc_write_entry(int slot, CCEntry* e)
-{
-    if (!cc_seek(cc_slot_offset(slot))) return 0;
-    return cc_write(e, CC_ENTRY_SIZE);
 }
 
 /* =========================================================================
@@ -188,87 +192,64 @@ static int cc_write_entry(int slot, CCEntry* e)
    Scan order: x outer, z mid, y inner (column-major -- best compression).
 ========================================================================= */
 
-/* Returns number of bytes written, or 0 on error.                        */
-static int cc_rle_encode(Map* map, unsigned char* buf, int buf_size)
+/* Returns number of bytes written, or 0 if buf is too small.             */
+static int cc_rle_encode(const BlockGrid* g, unsigned char* buf, int buf_size)
 {
-    int x, z, y;
-    int pos = 0;
-    int run_val, run_len;
+    unsigned char* out = buf;
+    unsigned char* end = buf + buf_size;
+    int top = g->top;
+    int col;
 
-    for (x = 0; x < CHUNK_SIZE; x++)
+    for (col = 0; col < GRID_LAYER; col++)
     {
-        for (z = 0; z < CHUNK_SIZE; z++)
+        const unsigned char* p = g->data + col;
+        int y = 0;
+        while (y < WORLD_Y_MAX)
         {
-            run_val = -1;
-            run_len = 0;
-
-            for (y = 0; y < WORLD_Y_MAX; y++)
+            /* Above top, everything is air                                */
+            int w = (y < top) ? *p : 0;
+            int start = y, run;
+            while (y < top && *p == w) { y++; p += GRID_LAYER; }
+            if (w == 0 && y >= top) y = WORLD_Y_MAX;
+            for (run = y - start; run > 0; run -= 255)
             {
-                int w = map_get(map,
-                    map->dx + x,
-                    map->dy + y,
-                    map->dz + z);
-                /* clamp to unsigned byte range                            */
-                if (w < 0)   w = 0;
-                if (w > 255) w = 255;
-
-                if (w == run_val && run_len < 255)
-                {
-                    run_len++;
-                }
-                else
-                {
-                    if (run_len > 0)
-                    {
-                        if (pos + 2 > buf_size) return 0;
-                        buf[pos++] = (unsigned char)run_len;
-                        buf[pos++] = (unsigned char)run_val;
-                    }
-                    run_val = w;
-                    run_len = 1;
-                }
-            }
-            /* flush last run                                              */
-            if (run_len > 0)
-            {
-                if (pos + 2 > buf_size) return 0;
-                buf[pos++] = (unsigned char)run_len;
-                buf[pos++] = (unsigned char)run_val;
+                if (out + 2 > end) return 0;
+                *out++ = (unsigned char)(run > 255 ? 255 : run);
+                *out++ = (unsigned char)w;
             }
         }
     }
-    return pos;
+    return (int)(out - buf);
 }
 
-static int cc_rle_decode(const unsigned char* buf, int buf_size,
-    Map* map, int p, int q)
+/* g must be allocated and empty.  Returns 0 if the data is corrupt.       */
+static int cc_rle_decode(const unsigned char* buf, int buf_size, BlockGrid* g)
 {
-    int x, z, y;
-    int pos = 0;
-    int base_x = p * CHUNK_SIZE;
-    int base_z = q * CHUNK_SIZE;
+    int col, pos = 0;
 
-    for (x = 0; x < CHUNK_SIZE; x++)
+    for (col = 0; col < GRID_LAYER; col++)
     {
-        for (z = 0; z < CHUNK_SIZE; z++)
+        int y = 0;
+        while (y < WORLD_Y_MAX)
         {
-            y = 0;
-            while (y < WORLD_Y_MAX)
+            int run, w;
+            unsigned char* p;
+            if (pos + 2 > buf_size) return 0;
+            run = buf[pos];
+            w = buf[pos + 1];
+            pos += 2;
+            if (run == 0 || y + run > WORLD_Y_MAX) return 0;
+            if (w == 0) { y += run; continue; }
+
+            /* The top block first: it grows the grid and updates top      */
+            if (y + run > g->top || (w != CLOUD && y + run > g->solid))
             {
-                int run_len, block;
-                int i;
-                if (pos + 2 > buf_size) return 0;
-                run_len = (int)buf[pos++];
-                block = (int)buf[pos++];
-                if (run_len == 0) return 0;  /* corrupt                   */
-                for (i = 0; i < run_len && y < WORLD_Y_MAX; i++, y++)
-                {
-                    if (block != 0)  /* skip air -- map defaults to 0     */
-                    {
-                        map_set(map, base_x + x, y, base_z + z, block);
-                    }
-                }
+                if (!grid_set(g, g->ox + col / CHUNK_SIZE, y + run - 1,
+                    g->oz + col % CHUNK_SIZE, w)) return 0;
             }
+            p = g->data + y * GRID_LAYER + col;
+            y += run;
+            for (; run > 0; run--) { *p = (unsigned char)w; p += GRID_LAYER; }
         }
     }
     return 1;
@@ -280,33 +261,130 @@ static int cc_rle_decode(const unsigned char* buf, int buf_size,
 
 static int cc_blank_index(void)
 {
-    unsigned char zeroes[CC_ENTRY_SIZE];
-    int i;
-    memset(zeroes, 0, CC_ENTRY_SIZE);
+    memset(s_index, 0, (size_t)(s_index_cap * CC_ENTRY_SIZE));
     if (!cc_seek(CC_HEADER_SIZE)) return 0;
-    for (i = 0; i < s_index_cap; i++)
-    {
-        if (!cc_write(zeroes, CC_ENTRY_SIZE)) return 0;
-    }
-    return 1;
+    return cc_write(s_index, s_index_cap * CC_ENTRY_SIZE);
+}
+
+/* (Re)allocate the RAM index for s_index_cap slots                        */
+static int cc_alloc_index(void)
+{
+    if (s_index) { free(s_index); s_index = NULL; }
+    if (s_index_cap <= 0 || s_index_cap > CC_INDEX_MAX ||
+        (s_index_cap & (s_index_cap - 1)) != 0) return 0;
+    s_index = (CCEntry*)malloc((size_t)(s_index_cap * CC_ENTRY_SIZE));
+    return s_index != NULL;
 }
 
 /* =========================================================================
    Public API
 ========================================================================= */
 
+/* Rewrite a v1.1 file (256 or 512 index slots) with CC_INDEX_CAP slots.
+   v1.1 stopped storing chunks once the index was full, so edits outside the
+   first 256 chunks were lost.  The old file stays in place until the new
+   one is complete.  Returns 0 if the old file must be kept as it is.      */
+static int cc_upgrade_index(void)
+{
+    HANDLE   hOld = s_hFile, hNew;
+    CCEntry* old_index = s_index;
+    int      old_cap = s_index_cap, old_start = s_data_start;
+    int      old_next = s_next_offset, old_count = s_chunk_count;
+    int      i, empty, slot, ok = 1;
+
+    hNew = CreateFileA("D:\\chunks.new", GENERIC_READ | GENERIC_WRITE,
+        0, NULL, CREATE_ALWAYS, 0, NULL);
+    if (hNew == INVALID_HANDLE_VALUE) return 0;
+
+    s_index = NULL;
+    s_index_cap = CC_INDEX_CAP;
+    s_data_start = CC_HEADER_SIZE + s_index_cap * CC_ENTRY_SIZE;
+    s_next_offset = s_data_start;
+    s_chunk_count = 0;
+    s_hFile = hNew;
+    if (!cc_alloc_index() || !cc_blank_index()) ok = 0;
+
+    for (i = 0; ok && i < old_cap; i++)
+    {
+        CCEntry        e = old_index[i];
+        unsigned char* buf;
+        if (!(e.flags & CC_ENTRY_OCCUPIED) || e.size <= 0) continue;
+        buf = (unsigned char*)malloc((size_t)e.size);
+        if (!buf) { ok = 0; break; }
+
+        s_hFile = hOld;
+        ok = cc_seek(e.offset) && cc_read(buf, e.size);
+        s_hFile = hNew;
+        if (ok)
+        {
+            e.offset = s_next_offset;
+            e.flags = CC_ENTRY_OCCUPIED | CC_ENTRY_PADDED;
+            s_next_offset += (e.size + CC_ALIGN - 1) & ~(CC_ALIGN - 1);
+            slot = cc_find_slot((int)e.p, (int)e.q, &empty);
+            if (slot < 0) slot = empty;
+            ok = slot >= 0 && cc_seek(e.offset) && cc_write(buf, e.size);
+            if (ok) { s_index[slot] = e; s_chunk_count++; }
+        }
+        free(buf);
+    }
+    if (ok) ok = cc_seek(CC_HEADER_SIZE) &&
+        cc_write(s_index, s_index_cap * CC_ENTRY_SIZE) && cc_write_header();
+
+    if (!ok)
+    {
+        CloseHandle(hNew);
+        DeleteFileA("D:\\chunks.new");
+        if (s_index) free(s_index);
+        s_hFile = hOld;
+        s_index = old_index;
+        s_index_cap = old_cap;
+        s_data_start = old_start;
+        s_next_offset = old_next;
+        s_chunk_count = old_count;
+        return 0;
+    }
+
+    free(old_index);
+    CloseHandle(hNew);
+    CloseHandle(hOld);
+    DeleteFileA("D:\\chunks.dat");
+    MoveFileA("D:\\chunks.new", "D:\\chunks.dat");
+    s_hFile = CreateFileA("D:\\chunks.dat", GENERIC_READ | GENERIC_WRITE,
+        0, NULL, OPEN_EXISTING, 0, NULL);
+    return s_hFile != INVALID_HANDLE_VALUE;
+}
+
+/* Reads the seed that the saved world was created with.                   */
+int ChunkCache_StoredSeed(int* seed)
+{
+    unsigned char hdr[CC_HEADER_SIZE];
+    HANDLE hf;
+    DWORD  got = 0;
+    int    ver;
+
+    hf = CreateFileA("D:\\chunks.dat", GENERIC_READ, FILE_SHARE_READ,
+        NULL, OPEN_EXISTING, 0, NULL);
+    if (hf == INVALID_HANDLE_VALUE) return 0;
+    if (!ReadFile(hf, hdr, CC_HEADER_SIZE, &got, NULL)) got = 0;
+    CloseHandle(hf);
+    if (got != CC_HEADER_SIZE) return 0;
+    if (hdr[0] != CC_MAGIC_0 || hdr[1] != CC_MAGIC_1 ||
+        hdr[2] != CC_MAGIC_2 || hdr[3] != CC_MAGIC_3) return 0;
+    memcpy(&ver, hdr + 4, 4);
+    if (ver != CC_VERSION) return 0;
+    memcpy(seed, hdr + 8, 4);
+    return 1;
+}
+
 int ChunkCache_Init(int seed)
 {
-    MEMORYSTATUS ms;
-    int is_128mb;
-
+    cc_finish_writes(1);
+    if (s_hFile != INVALID_HANDLE_VALUE)
+    {
+        CloseHandle(s_hFile);
+        s_hFile = INVALID_HANDLE_VALUE;
+    }
     s_seed = seed;
-
-    /* Determine index capacity from RAM                                   */
-    GlobalMemoryStatus(&ms);
-    is_128mb = (ms.dwTotalPhys >= (96 * 1024 * 1024));
-    s_index_cap = is_128mb ? CC_INDEX_CAP_128MB : CC_INDEX_CAP_64MB;
-    s_data_start = CC_HEADER_SIZE + s_index_cap * CC_ENTRY_SIZE;
 
     /* Try to open existing file                                           */
     s_hFile = CreateFileA("D:\\chunks.dat",
@@ -316,10 +394,13 @@ int ChunkCache_Init(int seed)
     if (s_hFile != INVALID_HANDLE_VALUE)
     {
         /* Validate header -- if bad (wrong seed, version) recreate        */
-        if (cc_read_header())
+        if (cc_read_header() && cc_alloc_index() &&
+            cc_seek(CC_HEADER_SIZE) &&
+            cc_read(s_index, s_index_cap * CC_ENTRY_SIZE))
         {
             /* File is valid and seed matches -- use it                    */
-            return 1;
+            if (s_index_cap < CC_INDEX_CAP) cc_upgrade_index();
+            return s_hFile != INVALID_HANDLE_VALUE;
         }
         /* Header mismatch -- close and recreate                          */
         CloseHandle(s_hFile);
@@ -334,8 +415,12 @@ int ChunkCache_Init(int seed)
         0, NULL, CREATE_ALWAYS, 0, NULL);
     if (s_hFile == INVALID_HANDLE_VALUE) return 0;
 
+    s_index_cap = CC_INDEX_CAP;
+    s_data_start = CC_HEADER_SIZE + s_index_cap * CC_ENTRY_SIZE;
     s_chunk_count = 0;
     s_next_offset = s_data_start;
+
+    if (!cc_alloc_index())  return 0;
 
     if (!cc_write_header()) return 0;
     if (!cc_blank_index())  return 0;
@@ -345,125 +430,288 @@ int ChunkCache_Init(int seed)
 
 void ChunkCache_Shutdown(void)
 {
+    cc_finish_writes(1);
     if (s_hFile != INVALID_HANDLE_VALUE)
     {
         cc_write_header();  /* flush counts / next_offset                  */
         CloseHandle(s_hFile);
         s_hFile = INVALID_HANDLE_VALUE;
     }
+    if (s_index) { free(s_index); s_index = NULL; }
 }
 
-int ChunkCache_Has(int p, int q)
+/* =========================================================================
+   Packed chunks
+========================================================================= */
+
+#define PACK_SCRATCH  (64 * 1024)       /* typical chunks need 5 to 15 KB   */
+static unsigned char s_scratch[PACK_SCRATCH];
+
+unsigned char* ChunkCache_Pack(const BlockGrid* g, int* size)
 {
-    int empty;
-    if (s_hFile == INVALID_HANDLE_VALUE) return 0;
-    return (cc_find_slot(p, q, &empty) >= 0) ? 1 : 0;
+    unsigned char* out, * big;
+    int n, cap;
+
+    *size = 0;
+    if (!g->data) return NULL;
+    n = cc_rle_encode(g, s_scratch, PACK_SCRATCH);
+    if (n > 0)
+    {
+        out = (unsigned char*)malloc((size_t)n);
+        if (out) { memcpy(out, s_scratch, (size_t)n); *size = n; }
+        return out;
+    }
+
+    /* Worst case: a new run at every block, plus the air above            */
+    cap = GRID_LAYER * 2 * (g->top + 2);
+    big = (unsigned char*)malloc((size_t)cap);
+    if (!big) return NULL;
+    n = cc_rle_encode(g, big, cap);
+    if (n <= 0) { free(big); return NULL; }
+    *size = n;
+    return big;
 }
 
-int ChunkCache_Load(int p, int q, Map* map)
+int ChunkCache_Unpack(const unsigned char* data, int size, BlockGrid* g)
 {
-    CCEntry e;
-    unsigned char* buf = NULL;
-    int empty, slot, ok;
-
-    if (s_hFile == INVALID_HANDLE_VALUE) return 0;
-
-    slot = cc_find_slot(p, q, &empty);
-    if (slot < 0) return 0;
-
-    /* Read the index entry                                                */
-    if (!cc_seek(cc_slot_offset(slot))) return 0;
-    if (!cc_read(&e, CC_ENTRY_SIZE))    return 0;
-
-    /* Read compressed data                                                */
-    buf = (unsigned char*)malloc((size_t)e.size);
-    if (!buf) return 0;
-
-    if (!cc_seek(e.offset))
-    {
-        free(buf); return 0;
-    }
-    if (!cc_read(buf, e.size))
-    {
-        free(buf); return 0;
-    }
-
-    /* Decompress into map                                                 */
-    ok = cc_rle_decode(buf, e.size, map, p, q);
-    free(buf);
-    return ok;
+    return cc_rle_decode(data, size, g);
 }
 
-int ChunkCache_Store(int p, int q, Map* map)
+int ChunkCache_Validate(const unsigned char* data, int size, int* top)
 {
-    CCEntry e;
-    unsigned char* buf = NULL;
-    int empty, slot, rle_size;
-
-    if (s_hFile == INVALID_HANDLE_VALUE) return 0;
-
-    buf = (unsigned char*)malloc((size_t)CC_RLE_MAX);
-    if (!buf) return 0;
-
-    rle_size = cc_rle_encode(map, buf, CC_RLE_MAX);
-    if (rle_size <= 0)
+    int col, pos = 0;
+    *top = 0;
+    for (col = 0; col < GRID_LAYER; col++)
     {
-        free(buf); return 0;
+        int y = 0;
+        while (y < WORLD_Y_MAX)
+        {
+            if (pos + 2 > size || data[pos] == 0) return 0;
+            y += data[pos];
+            if (data[pos + 1] && y > *top) *top = y;
+            pos += 2;
+        }
+        if (y != WORLD_Y_MAX) return 0;
     }
+    return 1;
+}
 
-    /* Find existing slot or claim empty                                   */
+/* =========================================================================
+   Background writes
+   The RAM index is updated at once.  The job then writes the data, the
+   index entry, and the header, in that order, so a power cut leaves the old
+   entry in place.
+========================================================================= */
+
+typedef struct WriteJob {
+    StreamJob        job;
+    struct WriteJob* next;          /* newest first; main thread only      */
+    int              p, q;
+    int              slot;
+    CCEntry          entry;
+    unsigned char    header[CC_HEADER_SIZE];
+    int              size;
+    /* data follows */
+} WriteJob;
+
+static WriteJob* s_writes = NULL;
+
+static int cc_run_write(StreamJob* job)
+{
+    WriteJob* w = (WriteJob*)job->user;
+    return cc_seek(w->entry.offset) && cc_write(w + 1, w->size) &&
+        cc_seek(cc_slot_offset(w->slot)) && cc_write(&w->entry, CC_ENTRY_SIZE) &&
+        cc_seek(0) && cc_write(w->header, CC_HEADER_SIZE);
+}
+
+int ChunkCache_Write(int p, int q, const unsigned char* data, int size)
+{
+    CCEntry    e;
+    WriteJob*  w, ** at;
+    int empty, slot, room, is_new = 0;
+
+    if (s_hFile == INVALID_HANDLE_VALUE || !s_index || size <= 0) return 0;
+
     slot = cc_find_slot(p, q, &empty);
     if (slot < 0)
     {
-        /* New entry -- use first empty slot                               */
-        if (empty < 0)
-        {
-            free(buf); return 0;
-        }   /* index full                          */
+        if (empty < 0) return 0;                    /* index full          */
         slot = empty;
-        s_chunk_count++;
-    }
-
-    /* Write data at end of file (or overwrite existing -- append only for
-       now; existing offset is reused only if new size fits, otherwise
-       append.  Simple strategy -- no fragmentation handling needed for
-       a game this size.)                                                  */
-
-       /* Check if existing entry has room                                    */
-    if (!cc_seek(cc_slot_offset(slot))) { free(buf); return 0; }
-    if (!cc_read(&e, CC_ENTRY_SIZE))
-    {
-        /* Likely new slot -- zero it                                      */
-        memset(&e, 0, CC_ENTRY_SIZE);
-        e.offset = s_next_offset;
-    }
-
-    if ((e.flags & CC_ENTRY_OCCUPIED) && e.size >= rle_size)
-    {
-        /* Reuse existing allocation                                       */
+        is_new = 1;
+        memset(&e, 0, sizeof(e));
     }
     else
     {
-        /* Append to end of file                                           */
-        e.offset = s_next_offset;
-        s_next_offset += rle_size;
+        e = s_index[slot];
     }
 
-    /* Write compressed block data                                         */
-    if (!cc_seek(e.offset)) { free(buf); return 0; }
-    if (!cc_write(buf, rle_size)) { free(buf); return 0; }
-    free(buf);
+    w = (WriteJob*)malloc(sizeof(WriteJob) + (size_t)size);
+    if (!w) return 0;
 
-    /* Update index entry                                                  */
+    /* This write replaces any older one for the same chunk                */
+    for (at = &s_writes; *at; )
+    {
+        WriteJob* old = *at;
+        if (old->p == p && old->q == q)
+        {
+            Stream_Cancel(&old->job);
+            *at = old->next;
+            free(old);
+        }
+        else
+        {
+            at = &old->next;
+        }
+    }
+
+    /* Overwrite in place when the data fits, otherwise append             */
+    room = e.size;
+    if (e.flags & CC_ENTRY_PADDED)
+        room = (e.size + CC_ALIGN - 1) & ~(CC_ALIGN - 1);
+    if (is_new || room < size)
+    {
+        e.offset = s_next_offset;
+        s_next_offset += (size + CC_ALIGN - 1) & ~(CC_ALIGN - 1);
+        e.flags = CC_ENTRY_PADDED;
+    }
     e.p = (short)p;
     e.q = (short)q;
-    e.size = rle_size;
-    e.flags = CC_ENTRY_OCCUPIED;
-    if (!cc_write_entry(slot, &e)) return 0;
+    e.size = size;
+    e.flags |= CC_ENTRY_OCCUPIED;
+    s_index[slot] = e;
+    if (is_new) s_chunk_count++;
 
-    /* Flush header periodically so counts survive a crash                 */
-    cc_write_header();
+    memset(w, 0, sizeof(WriteJob));
+    w->p = p;
+    w->q = q;
+    w->slot = slot;
+    w->entry = e;
+    cc_fill_header(w->header);
+    w->size = size;
+    memcpy(w + 1, data, (size_t)size);
+    w->job.run = cc_run_write;
+    w->job.user = w;
+    w->job.priority = STREAM_PRI_WRITE;
+    w->next = s_writes;
+    s_writes = w;
+    Stream_Submit(&w->job);
     return 1;
+}
+
+int ChunkCache_ServiceWrites(void)
+{
+    WriteJob** at = &s_writes;
+    int failed = 0;
+    while (*at)
+    {
+        WriteJob* w = *at;
+        int r = Stream_Result(&w->job);
+        if (r > 0)
+        {
+            *at = w->next;
+            free(w);
+            continue;
+        }
+        if (r < 0)
+        {
+            failed = 1;
+            Stream_Submit(&w->job);
+        }
+        at = &w->next;
+    }
+    return failed;
+}
+
+static void cc_finish_writes(int keep)
+{
+    while (s_writes)
+    {
+        WriteJob* w = s_writes;
+        if (keep) Stream_Wait(&w->job);
+        else      Stream_Cancel(&w->job);
+        s_writes = w->next;
+        free(w);
+    }
+}
+
+/* =========================================================================
+   Background reads
+========================================================================= */
+
+struct CCRead {
+    StreamJob      job;
+    int            offset, size;
+    int            ready;           /* served from a pending write         */
+    int            tries;
+    unsigned char* data;
+};
+
+static int cc_run_read(StreamJob* job)
+{
+    CCRead* r = (CCRead*)job->user;
+    return cc_seek(r->offset) && cc_read(r->data, r->size);
+}
+
+CCRead* ChunkCache_BeginRead(int p, int q)
+{
+    CCRead*   r;
+    WriteJob* w;
+    int       empty, slot;
+
+    slot = cc_find_slot(p, q, &empty);
+    if (slot < 0 || s_index[slot].size <= 0) return NULL;
+
+    r = (CCRead*)calloc(1, sizeof(CCRead));
+    if (!r) return NULL;
+    r->offset = s_index[slot].offset;
+    r->size = s_index[slot].size;
+    r->data = (unsigned char*)malloc((size_t)r->size);
+    if (!r->data) { free(r); return NULL; }
+
+    for (w = s_writes; w; w = w->next)
+    {
+        if (w->p != p || w->q != q) continue;
+        memcpy(r->data, w + 1, (size_t)r->size);
+        r->ready = 1;
+        return r;
+    }
+
+    r->job.run = cc_run_read;
+    r->job.user = r;
+    r->job.priority = STREAM_PRI_CHUNK;
+    Stream_Submit(&r->job);
+    return r;
+}
+
+int ChunkCache_PollRead(CCRead* r, unsigned char** data, int* size, int* top)
+{
+    int result = r->ready ? 1 : Stream_Result(&r->job);
+    if (result == 0) return 0;
+    if (result < 0 && r->tries < 3)
+    {
+        r->tries++;
+        Stream_Submit(&r->job);
+        return 0;
+    }
+    if (result > 0 && !ChunkCache_Validate(r->data, r->size, top)) result = -1;
+    if (result > 0)
+    {
+        *data = r->data;
+        *size = r->size;
+    }
+    else
+    {
+        free(r->data);
+    }
+    free(r);
+    return result;
+}
+
+void ChunkCache_CancelRead(CCRead* r)
+{
+    if (!r->ready) Stream_Cancel(&r->job);
+    free(r->data);
+    free(r);
 }
 
 /* =========================================================================
@@ -472,9 +720,7 @@ int ChunkCache_Store(int p, int q, Map* map)
 
 int ChunkCache_SaveState(CCSaveState* s)
 {
-    HANDLE hf;
     unsigned char buf[CS_SIZE];
-    DWORD written;
 
     memset(buf, 0, CS_SIZE);
     buf[0] = CS_MAGIC_0; buf[1] = CS_MAGIC_1;
@@ -492,12 +738,8 @@ int ChunkCache_SaveState(CCSaveState* s)
     memcpy(buf + 28, &s->ry, 4);
     memcpy(buf + 32, &s->day_time, 4);
 
-    hf = CreateFileA("D:\\save.dat", GENERIC_WRITE, 0, NULL,
-        CREATE_ALWAYS, 0, NULL);
-    if (hf == INVALID_HANDLE_VALUE) return 0;
-    WriteFile(hf, buf, CS_SIZE, &written, NULL);
-    CloseHandle(hf);
-    return ((int)written == CS_SIZE) ? 1 : 0;
+    Stream_SaveFile("D:\\save.dat", buf, CS_SIZE);
+    return 1;
 }
 
 int ChunkCache_LoadState(CCSaveState* s)
@@ -507,6 +749,7 @@ int ChunkCache_LoadState(CCSaveState* s)
     DWORD got;
     int stored_seed, ver;
 
+    Stream_DrainWrites();
     hf = CreateFileA("D:\\save.dat", GENERIC_READ, FILE_SHARE_READ,
         NULL, OPEN_EXISTING, 0, NULL);
     if (hf == INVALID_HANDLE_VALUE) return 0;
@@ -533,6 +776,8 @@ int ChunkCache_LoadState(CCSaveState* s)
 
 void ChunkCache_DeleteAll(void)
 {
+    cc_finish_writes(0);
+    Stream_DrainWrites();           /* a queued save.dat, for example      */
     if (s_hFile != INVALID_HANDLE_VALUE)
     {
         CloseHandle(s_hFile);

@@ -1,16 +1,10 @@
 /*---------------------------------------------------------------------------
-    CraftXB - db.cpp (rename from db.c)
-    Lightweight binary world persistence -- no sqlite3.
+    XbCraft - db.cpp
+    Reader for the v1.1 block edit file, D:\craft.db.
 
-    All data is held in a heap-allocated in-memory block array.
-    db_commit() and db_close() flush to D:\craft.sav using direct
-    Xbox CreateFile / WriteFile / ReadFile calls.
-
-    Block lookups are O(n) linear scan.  For a demo with at most a few
-    thousand edits this is negligible.
-
-    Integer floor division helper (floordiv) is local to this file.
-    CHUNK_SIZE comes from config.h to map block coords to chunk coords.
+    v1.1 saved placed blocks here and never saved broken ones.  Edits now
+    live in chunks.dat.  This module loads old edits, hands them to each
+    chunk as it loads, and shrinks the file as they move across.
 ---------------------------------------------------------------------------*/
 
 #include <xtl.h>
@@ -19,7 +13,8 @@
 
 #include "db.h"
 #include "config.h"
-#include "map.h"
+#include "stream.h"
+#include "grid.h"
 
 /* =========================================================================
    File format
@@ -61,6 +56,7 @@ static float        s_px, s_py, s_pz, s_prx, s_pry;
 /* Block edit array -- heap allocated at db_init */
 static BlockEntry* s_blocks = NULL;
 static int          s_nblocks = 0;
+static int          s_changed = 0;     /* file is out of date              */
 
 /* =========================================================================
    Helpers
@@ -172,6 +168,7 @@ int db_init(char* path)
     /* Allocate block edit array */
     s_blocks = (BlockEntry*)malloc(MAX_BLOCK_EDITS * sizeof(BlockEntry));
     s_nblocks = 0;
+    s_changed = 0;
     if (!s_blocks) return 1;
 
     s_has_state = 0;
@@ -185,26 +182,21 @@ int db_init(char* path)
 void db_close(void)
 {
     if (!s_enabled) return;
-    SaveFile();
+    db_commit();
     if (s_blocks) { free(s_blocks); s_blocks = NULL; }
     s_nblocks = 0;
 }
 
+/* Rewrites the file only when edits have moved out of it.                 */
 void db_commit(void)
 {
-    if (!s_enabled) return;
+    if (!s_enabled || !s_changed) return;
+    Stream_DrainWrites();       /* the chunks must be on disk first        */
     SaveFile();
+    s_changed = 0;
 }
 
 /* --- Player state ------------------------------------------------------- */
-
-void db_save_state(float x, float y, float z, float rx, float ry)
-{
-    if (!s_enabled) return;
-    s_has_state = 1;
-    s_px = x; s_py = y; s_pz = z;
-    s_prx = rx; s_pry = ry;
-}
 
 int db_load_state(float* x, float* y, float* z, float* rx, float* ry)
 {
@@ -216,79 +208,39 @@ int db_load_state(float* x, float* y, float* z, float* rx, float* ry)
 
 /* --- Block edits -------------------------------------------------------- */
 
-void db_insert_block(int p, int q, int x, int y, int z, int w)
+int db_has_blocks(void) { return s_enabled && s_blocks && s_nblocks > 0; }
+
+int db_chunk_has_blocks(int p, int q)
 {
     int i;
-    (void)p; (void)q;  /* chunk coords not needed -- derived from x,z */
-    if (!s_enabled || !s_blocks) return;
-
-    /* Update existing entry if present */
+    if (!db_has_blocks()) return 0;
     for (i = 0; i < s_nblocks; i++)
-    {
-        if (s_blocks[i].x == x &&
-            s_blocks[i].y == y &&
-            s_blocks[i].z == z)
-        {
-            if (w == 0)
-            {
-                /* Remove entry by swapping with last */
-                s_blocks[i] = s_blocks[s_nblocks - 1];
-                s_nblocks--;
-            }
-            else
-            {
-                s_blocks[i].w = w;
-            }
-            return;
-        }
-    }
-
-    /* Append new entry */
-    if (w == 0) return;  /* deleting a block not in save = no-op */
-    if (s_nblocks >= MAX_BLOCK_EDITS) return;
-
-    s_blocks[s_nblocks].x = x;
-    s_blocks[s_nblocks].y = y;
-    s_blocks[s_nblocks].z = z;
-    s_blocks[s_nblocks].w = w;
-    s_nblocks++;
+        if (chunked_local(s_blocks[i].x) == p &&
+            chunked_local(s_blocks[i].z) == q) return 1;
+    return 0;
 }
 
-void db_load_blocks(Map* map, int p, int q)
+int db_take_blocks(BlockGrid* g, int p, int q)
 {
-    int i;
-    if (!s_enabled || !s_blocks) return;
+    int i = 0, taken = 0;
+    if (!s_enabled || !s_blocks) return 0;
 
-    for (i = 0; i < s_nblocks; i++)
+    while (i < s_nblocks)
     {
         if (chunked_local(s_blocks[i].x) == p &&
             chunked_local(s_blocks[i].z) == q)
         {
-            map_set(map, s_blocks[i].x, s_blocks[i].y,
+            grid_set(g, s_blocks[i].x, s_blocks[i].y,
                 s_blocks[i].z, s_blocks[i].w);
+            s_blocks[i] = s_blocks[s_nblocks - 1];
+            s_nblocks--;
+            taken++;
+        }
+        else
+        {
+            i++;
         }
     }
-}
-
-/* --- Stubs -------------------------------------------------------------- */
-
-void db_insert_light(int p, int q, int x, int y, int z, int w)
-{
-    (void)p; (void)q; (void)x; (void)y; (void)z; (void)w;
-}
-
-void db_load_lights(Map* map, int p, int q)
-{
-    (void)map; (void)p; (void)q;
-}
-
-int db_get_key(int p, int q)
-{
-    (void)p; (void)q;
-    return 0;
-}
-
-void db_set_key(int p, int q, int key)
-{
-    (void)p; (void)q; (void)key;
+    if (taken) s_changed = 1;
+    return taken;
 }

@@ -1,248 +1,191 @@
 /*---------------------------------------------------------------------------
-    CraftXB - cube.c
-    Voxel geometry builders.
-
-    Vertex format change from original Craft:
-        OLD: float x,y,z, nx,ny,nz, u,v, ao, light  (10 floats = 40 bytes)
-        NEW: float x,y,z, DWORD diffuse, float u,v   ( 6 slots  = 24 bytes)
-
-    Normals are dropped entirely.  Face brightness, AO, and light are all
-    baked into a single greyscale D3DCOLOR diffuse value per vertex:
-
-        face_brightness[face]  -- per-face directional factor (0.5 .. 1.0)
-        ao_factor              -- 0.3 + (1.0 - ao) * 0.7   (matches shader)
-        brightness             -- face_brightness * ao_factor, floored by light
-        diffuse                -- D3DCOLOR_XRGB(b, b, b) where b = brightness*255
-
-    D3DRS_LIGHTING must remain FALSE (set in render.cpp) so the fixed-
-    function pipeline passes diffuse through to the texture stage modulate
-    unchanged.
-
-    Dropped from original: make_player, make_character, make_character_3d,
-    make_sphere, _make_sphere.  Not needed for this demo.
+    XbCraft - cube.cpp
+    Voxel geometry builders.  See cube.h for the vertex and atlas layout.
 ---------------------------------------------------------------------------*/
 
 #include <math.h>
-#include <xtl.h>       /* DWORD, D3DCOLOR */
+#include <xtl.h>       /* DWORD */
 #include "cube.h"
 #include "item.h"
-#include "matrix.h"
 #include "util.h"
 
-/* --- per-face directional brightness ------------------------------------ */
-/*  Mimics the original light_direction = normalize(-1, 1, -1) diffuse      */
-/*  contribution but simplified to stable per-face constants.               */
-/*  Top is always brightest; bottom always darkest; sides mid-range.        */
-
-static const float s_faceBrightness[6] =
+/* Per-face brightness, indexed like the FACE_* bits.  The top is brightest
+   and the bottom darkest.                                                  */
+static const DWORD s_faceColor[6] =
 {
-    0.6f,   /* left   (-X) */
-    0.6f,   /* right  (+X) */
-    1.0f,   /* top    (+Y) */
-    0.5f,   /* bottom (-Y) */
-    0.8f,   /* front  (-Z) */
-    0.8f    /* back   (+Z) */
+    0xFF999999,   /* left   (-X)  0.60 */
+    0xFF999999,   /* right  (+X)  0.60 */
+    0xFFFFFFFF,   /* top    (+Y)  1.00 */
+    0xFF7F7F7F,   /* bottom (-Y)  0.50 */
+    0xFFCCCCCC,   /* front  (-Z)  0.80 */
+    0xFFCCCCCC    /* back   (+Z)  0.80 */
+};
+/* Clouds stay bright underneath                                           */
+static const DWORD s_cloudColor[6] =
+{
+    0xFFF0F0F0, 0xFFF0F0F0, 0xFFFFFFFF, 0xFFE0E0E0, 0xFFF6F6F6, 0xFFF6F6F6
 };
 
-/* Pack greyscale brightness (0..1) into a D3DCOLOR XRGB value */
-static DWORD BakeColor(float brightness)
+/* Corner signs and texture corners, in quad order.  Every quad is
+   counter-clockwise when seen from outside the cube.                       */
+static const signed char s_corner[6][4][3] =
 {
-    BYTE b;
-    if (brightness < 0.0f) brightness = 0.0f;
-    if (brightness > 1.0f) brightness = 1.0f;
-    b = (BYTE)(brightness * 255.0f);
-    return 0xFF000000 | ((DWORD)b << 16) | ((DWORD)b << 8) | (DWORD)b;
+    {{-1,-1,-1},{-1,-1, 1},{-1, 1, 1},{-1, 1,-1}},
+    {{ 1,-1,-1},{ 1, 1,-1},{ 1, 1, 1},{ 1,-1, 1}},
+    {{-1, 1,-1},{-1, 1, 1},{ 1, 1, 1},{ 1, 1,-1}},
+    {{-1,-1,-1},{ 1,-1,-1},{ 1,-1, 1},{-1,-1, 1}},
+    {{-1,-1,-1},{-1, 1,-1},{ 1, 1,-1},{ 1,-1,-1}},
+    {{-1,-1, 1},{ 1,-1, 1},{ 1, 1, 1},{-1, 1, 1}}
+};
+static const unsigned char s_uv[6][4][2] =
+{
+    {{0,0},{1,0},{1,1},{0,1}},
+    {{1,0},{1,1},{0,1},{0,0}},
+    {{0,1},{0,0},{1,0},{1,1}},
+    {{0,0},{1,0},{1,1},{0,1}},
+    {{0,0},{0,1},{1,1},{1,0}},
+    {{1,0},{0,0},{0,1},{1,1}}
+};
+
+/* cos and sin of 0, 22.5, 45, 67.5 degrees... for plant rotation           */
+static const float s_cos16[16] =
+{
+    1.0f, 0.92388f, 0.70711f, 0.38268f, 0.0f, -0.38268f, -0.70711f, -0.92388f,
+    -1.0f, -0.92388f, -0.70711f, -0.38268f, 0.0f, 0.38268f, 0.70711f, 0.92388f
+};
+
+void atlas_uv(int tile, float* u0, float* v0, float* u1, float* v1)
+{
+    const float px = 1.0f / (float)ATLAS_SIZE;
+    *u0 = (float)((tile & 15) * ATLAS_CELL + ATLAS_GUTTER) * px;
+    *v0 = (float)((tile >> 4) * ATLAS_CELL + ATLAS_GUTTER) * px;
+    *u1 = *u0 + (float)ATLAS_TILE * px;
+    *v1 = *v0 + (float)ATLAS_TILE * px;
 }
 
-/* =========================================================================
-   make_cube_faces
-   Emits up to 6 faces * 6 vertices = 36 vertices into *data.
-   Each vertex: float x,y,z | DWORD diffuse | float u,v  (24 bytes)
-========================================================================= */
-
-void make_cube_faces(
-    float* data, float ao[6][4], float light[6][4],
-    int left, int right, int top, int bottom, int front, int back,
-    int wleft, int wright, int wtop, int wbottom, int wfront, int wback,
-    float x, float y, float z, float n)
+const signed char* cube_corner(int face, int vertex)
 {
-    static const float positions[6][4][3] = {
-        {{-1,-1,-1},{-1,-1,+1},{-1,+1,-1},{-1,+1,+1}},
-        {{+1,-1,-1},{+1,-1,+1},{+1,+1,-1},{+1,+1,+1}},
-        {{-1,+1,-1},{-1,+1,+1},{+1,+1,-1},{+1,+1,+1}},
-        {{-1,-1,-1},{-1,-1,+1},{+1,-1,-1},{+1,-1,+1}},
-        {{-1,-1,-1},{-1,+1,-1},{+1,-1,-1},{+1,+1,-1}},
-        {{-1,-1,+1},{-1,+1,+1},{+1,-1,+1},{+1,+1,+1}}
-    };
-    static const float uvs[6][4][2] = {
-        {{0,0},{1,0},{0,1},{1,1}},
-        {{1,0},{0,0},{1,1},{0,1}},
-        {{0,1},{0,0},{1,1},{1,0}},
-        {{0,0},{0,1},{1,0},{1,1}},
-        {{0,0},{0,1},{1,0},{1,1}},
-        {{1,0},{1,1},{0,0},{0,1}}
-    };
-    static const int indices[6][6] = {
-        {0,3,2,0,1,3},
-        {0,3,1,0,2,3},
-        {0,3,2,0,1,3},
-        {0,3,1,0,2,3},
-        {0,3,2,0,1,3},
-        {0,3,1,0,2,3}
-    };
-    static const int flipped[6][6] = {
-        {0,1,2,1,3,2},
-        {0,2,1,2,3,1},
-        {0,1,2,1,3,2},
-        {0,2,1,2,3,1},
-        {0,1,2,1,3,2},
-        {0,2,1,2,3,1}
-    };
+    return s_corner[face][vertex];
+}
 
+int cube_shade(int face, int w)
+{
+    return (int)((w == CLOUD ? s_cloudColor : s_faceColor)[face] & 0xFF);
+}
+
+/* Sunlight plus torchlight of a vertex colour */
+static int Glow(DWORD c)
+{
+    return (int)(c & 0xFF) + (int)(c >> 24);
+}
+
+int make_cube(float* data, int faces,
+    float x, float y, float z, float n, int w, const DWORD* colors)
+{
+    const DWORD* color = (w == CLOUD) ? s_cloudColor : s_faceColor;
     float* d = data;
-    float s = 0.0625f;
-    float a = 0.0f + 1.0f / 2048.0f;
-    float b2 = s - 1.0f / 2048.0f;
-    int faces[6] = { left,  right, top,    bottom, front, back };
-    int tiles[6] = { wleft, wright, wtop,  wbottom, wfront, wback };
-    int i, v;
+    float  u[2], v[2];
+    int    i, k, v4, first;
 
     for (i = 0; i < 6; i++)
     {
-        float du, dv, fb, ao_f, br;
-        int flip, j;
-        DWORD diffuse;
-
-        if (faces[i] == 0)
-            continue;
-
-        du = (float)(tiles[i] % 16) * s;
-        dv = (float)(tiles[i] / 16) * s;
-        flip = (ao[i][0] + ao[i][3]) > (ao[i][1] + ao[i][2]);
-        fb = s_faceBrightness[i];
-
-        for (v = 0; v < 6; v++)
+        if (!(faces & (1 << i))) continue;
+        atlas_uv(cube_tile(w, i), &u[0], &v[0], &u[1], &v[1]);
+        first = 0;
+        if (colors)
         {
-            j = flip ? flipped[i][v] : indices[i][v];
-
-            /* Bake brightness = face * ao, floored by light value */
-            ao_f = 0.3f + (1.0f - ao[i][j]) * 0.7f;
-            br = fb * ao_f;
-            if (light[i][j] > br) br = light[i][j];
-            diffuse = BakeColor(br);
-
-            *(d++) = x + n * positions[i][j][0];  /* x */
-            *(d++) = y + n * positions[i][j][1];  /* y */
-            *(d++) = z + n * positions[i][j][2];  /* z */
-            *((DWORD*)d) = diffuse; d++;                 /* diffuse */
-            *(d++) = du + (uvs[i][j][0] ? b2 : a); /* u */
-            *(d++) = dv + (uvs[i][j][1] ? b2 : a); /* v */
+            /* Start the quad on its brighter diagonal, so that the two
+               triangles of every face blend the corner light the same way   */
+            first = Glow(colors[0]) + Glow(colors[2]) <
+                Glow(colors[1]) + Glow(colors[3]);
         }
+        for (v4 = 0; v4 < 4; v4++)
+        {
+            k = (v4 + first) & 3;
+            d[0] = x + n * (float)s_corner[i][k][0];
+            d[1] = y + n * (float)s_corner[i][k][1];
+            d[2] = z + n * (float)s_corner[i][k][2];
+            *((DWORD*)(d + 3)) = colors ? colors[k] : color[i];
+            d[4] = u[s_uv[i][k][0]];
+            d[5] = v[s_uv[i][k][1]];
+            d += CRAFT_VERT_FLOATS;
+        }
+        if (colors) colors += 4;
     }
+    return (int)(d - data) / CRAFT_VERT_FLOATS;
 }
 
-/* =========================================================================
-   make_cube
-   Convenience wrapper -- looks up per-face tile indices from blocks[w].
-========================================================================= */
-
-void make_cube(
-    float* data, float ao[6][4], float light[6][4],
-    int left, int right, int top, int bottom, int front, int back,
-    float x, float y, float z, float n, int w)
+int cube_tile(int w, int face)
 {
-    int wleft = blocks[w][0];
-    int wright = blocks[w][1];
-    int wtop = blocks[w][2];
-    int wbottom = blocks[w][3];
-    int wfront = blocks[w][4];
-    int wback = blocks[w][5];
-    make_cube_faces(
-        data, ao, light,
-        left, right, top, bottom, front, back,
-        wleft, wright, wtop, wbottom, wfront, wback,
-        x, y, z, n);
+    return blocks[w == LEAVES_PLACED ? LEAVES : w][face];
 }
 
-/* =========================================================================
-   make_plant
-   Cross-billboard geometry for grass and flowers.
-   ao, light: single values applied uniformly to all vertices.
-========================================================================= */
-
-void make_plant(
-    float* data, float ao, float light,
-    float px, float py, float pz, float n, int w, float rotation)
+int make_box(float* data, int faces, float x, float y, float z,
+    const unsigned char* lo, const unsigned char* hi,
+    const unsigned char* tile, const DWORD* colors)
 {
-    static const float positions[4][4][3] = {
-        {{ 0,-1,-1},{ 0,-1,+1},{ 0,+1,-1},{ 0,+1,+1}},
-        {{ 0,-1,-1},{ 0,-1,+1},{ 0,+1,-1},{ 0,+1,+1}},
-        {{-1,-1, 0},{-1,+1, 0},{+1,-1, 0},{+1,+1, 0}},
-        {{-1,-1, 0},{-1,+1, 0},{+1,-1, 0},{+1,+1, 0}}
-    };
-    static const float uvs[4][4][2] = {
-        {{0,0},{1,0},{0,1},{1,1}},
-        {{1,0},{0,0},{1,1},{0,1}},
-        {{0,0},{0,1},{1,0},{1,1}},
-        {{1,0},{1,1},{0,0},{0,1}}
-    };
-    static const int indices[4][6] = {
-        {0,3,2,0,1,3},
-        {0,3,1,0,2,3},
-        {0,3,2,0,1,3},
-        {0,3,1,0,2,3}
-    };
-
+    /* Axes across and up the texture of each face                          */
+    static const unsigned char across[6] = { 2, 2, 0, 0, 0, 0 };
+    static const unsigned char up[6] = { 1, 1, 2, 2, 1, 1 };
+    float  base[3];
     float* d = data;
-    float s = 0.0625f;
-    float a = 0.0f;
-    float b2 = s;
-    float du = (float)(plants[w] % 16) * s;
-    float dv = (float)(plants[w] / 16) * s;
-    float ao_f, br;
-    DWORD diffuse;
-    float ma[16], mb[16];
-    int i, v;
+    int    i, k, a;
 
-    /* Plants use uniform brightness -- no face normal differentiation */
-    ao_f = 0.3f + (1.0f - ao) * 0.7f;
-    br = 0.85f * ao_f;
-    if (light > br) br = light;
-    diffuse = BakeColor(br);
-
-    for (i = 0; i < 4; i++)
+    base[0] = x - 0.5f; base[1] = y - 0.5f; base[2] = z - 0.5f;
+    for (i = 0; i < 6; i++)
     {
-        for (v = 0; v < 6; v++)
+        float u0, v0, u1, v1;
+        if (!(faces & (1 << i))) continue;
+        atlas_uv(tile[i], &u0, &v0, &u1, &v1);
+        for (k = 0; k < 4; k++)
         {
-            int j = indices[i][v];
-            *(d++) = n * positions[i][j][0];           /* x */
-            *(d++) = n * positions[i][j][1];           /* y */
-            *(d++) = n * positions[i][j][2];           /* z */
-            *((DWORD*)d) = diffuse; d++;                     /* diffuse */
-            *(d++) = du + (uvs[i][j][0] ? b2 : a);    /* u */
-            *(d++) = dv + (uvs[i][j][1] ? b2 : a);    /* v */
+            float p[3];
+            for (a = 0; a < 3; a++)
+                p[a] = (float)(s_corner[i][k][a] > 0 ? hi[a] : lo[a]) * (1.0f / 16.0f);
+            d[0] = base[0] + p[0];
+            d[1] = base[1] + p[1];
+            d[2] = base[2] + p[2];
+            *((DWORD*)(d + 3)) = colors[i];
+            d[4] = u0 + (u1 - u0) * p[across[i]];
+            d[5] = v0 + (v1 - v0) * p[up[i]];
+            d += CRAFT_VERT_FLOATS;
         }
     }
-
-    /* Apply Y-axis rotation then translation to positions only.
-       Stride is CRAFT_VERT_FLOATS (6); diffuse at slot [3] is untouched
-       by mat_apply since it only reads/writes vec3 at the given offset.  */
-    mat_identity(ma);
-    mat_rotate(mb, 0, 1, 0, RADIANS(rotation));
-    mat_multiply(ma, mb, ma);
-    mat_apply(data, ma, 24, 0, CRAFT_VERT_FLOATS);
-
-    mat_translate(mb, px, py, pz);
-    mat_multiply(ma, mb, ma);
-    mat_apply(data, ma, 24, 0, CRAFT_VERT_FLOATS);
+    return (int)(d - data) / CRAFT_VERT_FLOATS;
 }
 
-/* =========================================================================
-   make_cube_wireframe
-   24 XYZ-only vertices for a block selection highlight box.
-   Separate FVF (D3DFVF_XYZ) at draw time -- no diffuse, no UV.
-========================================================================= */
+int make_plant(float* data, float x, float y, float z, float n,
+    int w, int rotation, DWORD color)
+{
+    static const signed char side[4] = { -1, -1, 1, 1 };
+    static const signed char up[4] = { -1, 1, 1, -1 };
+    float  c = n * s_cos16[rotation & 15];
+    float  s = n * s_cos16[(rotation + 12) & 15];
+    float  u0, v0, u1, v1;
+    float* d = data;
+    int    q, k;
 
+    atlas_uv(plant_tile(w), &u0, &v0, &u1, &v1);
+    for (q = 0; q < 2; q++)
+    {
+        /* The second quad is the first one turned by 90 degrees            */
+        float ax = q ? -s : c;
+        float az = q ? c : s;
+        for (k = 0; k < 4; k++)
+        {
+            d[0] = x + ax * (float)side[k];
+            d[1] = y + n * (float)up[k];
+            d[2] = z + az * (float)side[k];
+            *((DWORD*)(d + 3)) = color;
+            d[4] = side[k] < 0 ? u0 : u1;
+            d[5] = up[k] < 0 ? v0 : v1;
+            d += CRAFT_VERT_FLOATS;
+        }
+    }
+    return 8;
+}
+
+/* 24 XYZ-only vertices for the block selection box                         */
 void make_cube_wireframe(float* data, float x, float y, float z, float n)
 {
     static const float positions[8][3] = {

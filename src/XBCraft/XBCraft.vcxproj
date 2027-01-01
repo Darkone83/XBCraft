@@ -24,7 +24,22 @@
     <ClCompile Include="item.cpp" />
     <ClCompile Include="lodepng.c" />
     <ClCompile Include="main.cpp" />
-    <ClCompile Include="map.cpp" />
+    <ClCompile Include="grid.cpp" />
+    <ClCompile Include="light.cpp" />
+    <ClCompile Include="mob.cpp" />
+    <ClCompile Include="shape.cpp" />
+    <ClCompile Include="water.cpp" />
+    <ClCompile Include="weather.cpp" />
+    <ClCompile Include="voxel.cpp" />
+    <ClCompile Include="grow.cpp" />
+    <ClCompile Include="chest.cpp" />
+    <ClCompile Include="sound.cpp" />
+    <ClCompile Include="mobdef.cpp" />
+    <ClCompile Include="drops.cpp" />
+    <ClCompile Include="stream.cpp" />
+    <ClCompile Include="trace.cpp" />
+    <ClCompile Include="hud.cpp" />
+    <ClCompile Include="survival.cpp" />
     <ClCompile Include="matrix.cpp" />
     <ClCompile Include="menu.cpp" />
     <ClCompile Include="noise.cpp" />
@@ -32,7 +47,6 @@
     <ClCompile Include="ring.cpp" />
     <ClCompile Include="tex.cpp" />
     <ClCompile Include="util.cpp" />
-    <ClCompile Include="video.cpp" />
     <ClCompile Include="world.cpp" />
   </ItemGroup>
   <ItemGroup>
@@ -49,7 +63,26 @@
     <ClInclude Include="input.h" />
     <ClInclude Include="item.h" />
     <ClInclude Include="lodepng.h" />
-    <ClInclude Include="map.h" />
+    <ClInclude Include="game.h" />
+    <ClInclude Include="grid.h" />
+    <ClInclude Include="light.h" />
+    <ClInclude Include="mob.h" />
+    <ClInclude Include="shape.h" />
+    <ClInclude Include="water.h" />
+    <ClInclude Include="weather.h" />
+    <ClInclude Include="voxel.h" />
+    <ClInclude Include="grow.h" />
+    <ClInclude Include="chest.h" />
+    <ClInclude Include="atlas_png.h" />
+    <ClInclude Include="sound.h" />
+    <ClInclude Include="font_data.h" />
+    <ClInclude Include="mobdef.h" />
+    <ClInclude Include="mobfmt.h" />
+    <ClInclude Include="drops.h" />
+    <ClInclude Include="stream.h" />
+    <ClInclude Include="trace.h" />
+    <ClInclude Include="hud.h" />
+    <ClInclude Include="survival.h" />
     <ClInclude Include="matrix.h" />
     <ClInclude Include="menu.h" />
     <ClInclude Include="minimp3.h" />
@@ -58,7 +91,6 @@
     <ClInclude Include="ring.h" />
     <ClInclude Include="tex.h" />
     <ClInclude Include="util.h" />
-    <ClInclude Include="video.h" />
     <ClInclude Include="windows.h" />
     <ClInclude Include="world.h" />
   </ItemGroup>
@@ -197,7 +229,7 @@ MKDIR "$(OutDir)XISO"
       <EnableCOMDATFolding>true</EnableCOMDATFolding>
       <OptimizeReferences>true</OptimizeReferences>
       <GenerateDebugInformation>true</GenerateDebugInformation>
-      <AdditionalDependencies>xboxkrnl.lib;libcmt.lib;xapilib.lib;d3d8.lib;d3dx8.lib;dsound.lib;xgraphics.lib;xmv.lib</AdditionalDependencies>
+      <AdditionalDependencies>xboxkrnl.lib;libcmt.lib;xapilib.lib;d3d8.lib;d3dx8.lib;dsound.lib;xgraphics.lib</AdditionalDependencies>
       <IgnoreAllDefaultLibraries>true</IgnoreAllDefaultLibraries>
       <BaseAddress>
       </BaseAddress>

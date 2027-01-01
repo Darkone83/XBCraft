@@ -1,16 +1,28 @@
 /*---------------------------------------------------------------------------
     CraftXB - audio.cpp
-    DirectSound SFX pool + MP3 music streaming.
+    Sound effects and MP3 music streaming.
 
     Two looping tracks on D: (XBE root):
         D:\track0.mp3   title / menu
         D:\track1.mp3   overworld
 
-    Streaming design (from ScorchedXB):
-        256KB ring buffer split into two 128KB halves.
-        Background thread fills the dead half whenever the play cursor
-        leaves it.  Both tracks loop -- s_bLoopTrack is always TRUE.
-        s_bEOF is handled for robustness but will not fire in normal use.
+    Streaming design:
+        The MP3 stays on the HDD.  The background loader (stream.h) keeps
+        about 64 KB of it in RAM.
+        The music thread decodes one MP3 frame (26 ms of audio) per pass into
+        a 256 KB DirectSound ring buffer, and keeps the ring nearly full.
+        Decoding in single frames keeps each burst short.  v1.1 decoded half
+        the ring at once, at the highest thread priority.
+        Both tracks loop.
+
+    DirectSound rules, learned on hardware in DarkDash:
+        - Every DirectSound call is made under s_dsLock.  DirectSoundDoWork
+          runs deferred work on the same structures that the other calls use.
+        - The ring is locked once, before playback.  After that the music
+          thread writes through the saved pointer.  A Lock on a playing
+          buffer can wedge and never return.
+        - The main thread never waits for the music thread without a limit.
+        - Sound effects are queued, and the music thread plays them.
 
     minimp3 intrin.h conflict fix:
         Hiding _M_IX86 before the include prevents minimp3 from pulling in
@@ -32,13 +44,21 @@
 
 #include "audio.h"
 #include "render.h"   /* g_pDS */
+#include "stream.h"
+#include "trace.h"
 
 /* =========================================================================\
    Constants
 ========================================================================= */
 
 #define AUDIO_STREAM_BUFSIZE  ( 256 * 1024 )
-#define AUDIO_STREAM_HALF     ( AUDIO_STREAM_BUFSIZE / 2 )
+
+/* Compressed data: a read is queued when one block of room is free, so 32 KB
+   or more stays buffered.  That is over a second at up to 256 kbps.        */
+#define MP3_WINDOW      ( 64 * 1024 )
+#define MP3_BLOCK       ( 32 * 1024 )
+#define MP3_MIN_DECODE  ( 16 * 1024 )   /* what minimp3 wants to see ahead   */
+#define PCM_FRAME_MAX   ( MINIMP3_MAX_SAMPLES_PER_FRAME * (int)sizeof(short) )
 
 static const char* s_szTracks[2] =
 {
@@ -50,278 +70,269 @@ static const char* s_szTracks[2] =
    Helpers
 ========================================================================= */
 
-static long VolToDB(int nVol)
+/* DirectSound volumes are in hundredths of a decibel */
+static long VolumeOf(float db)
 {
-    if (nVol <= 0)   return DSBVOLUME_MIN;
-    if (nVol >= 100) return 0L;
-    return (long)(nVol * 100) - 10000L;
+    if (db <= -90.0f) return DSBVOLUME_MIN;
+    return db >= 0.0f ? 0L : (long)(db * 100.0f);
 }
 
 /* =========================================================================
-   SFX pool
+   Sound effects
 ========================================================================= */
 
-typedef struct { IDirectSoundBuffer* pBuf; int bUsed; } SfxSlot;
-static SfxSlot s_sfx[AUDIO_SFX_MAX];
+#define SFX_QUEUE  16
 
-typedef struct { char id[4]; DWORD size; } RiffChunk;
+typedef struct { int id; long volume; DWORD rate; } SfxCall;
 
-static int FourCC(const char* p, const char* t)
-{
-    return p[0] == t[0] && p[1] == t[1] && p[2] == t[2] && p[3] == t[3];
-}
-
-static IDirectSoundBuffer* LoadWAV(const char* pszPath)
-{
-    HANDLE              hFile;
-    DWORD               dwRead;
-    char                hdr[12];
-    RiffChunk           chunk;
-    WAVEFORMATEX        wfx;
-    BYTE* pData = NULL;
-    DWORD               dwDataSize = 0;
-    DSBUFFERDESC        desc;
-    IDirectSoundBuffer* pBuf = NULL;
-    void* pLock;
-    DWORD               dwLock;
-    int                 bGotFmt = 0;
-    int                 bGotData = 0;
-
-    hFile = CreateFile(pszPath, GENERIC_READ, FILE_SHARE_READ,
-        NULL, OPEN_EXISTING, 0, NULL);
-    if (hFile == INVALID_HANDLE_VALUE) return NULL;
-
-    ReadFile(hFile, hdr, 12, &dwRead, NULL);
-    if (dwRead < 12 || !FourCC(hdr, "RIFF") || !FourCC(hdr + 8, "WAVE"))
-        goto cleanup;
-
-    while (ReadFile(hFile, &chunk, 8, &dwRead, NULL) && dwRead == 8)
-    {
-        if (FourCC(chunk.id, "fmt "))
-        {
-            DWORD n = chunk.size < sizeof(wfx) ? chunk.size : sizeof(wfx);
-            ZeroMemory(&wfx, sizeof(wfx));
-            ReadFile(hFile, &wfx, n, &dwRead, NULL);
-            if (chunk.size > n)
-                SetFilePointer(hFile, (LONG)(chunk.size - n), NULL, FILE_CURRENT);
-            bGotFmt = 1;
-        }
-        else if (FourCC(chunk.id, "data"))
-        {
-            dwDataSize = chunk.size;
-            pData = (BYTE*)malloc(dwDataSize);
-            if (pData) ReadFile(hFile, pData, dwDataSize, &dwRead, NULL);
-            bGotData = 1;
-        }
-        else
-        {
-            DWORD skip = (chunk.size + 1) & ~1u;
-            SetFilePointer(hFile, (LONG)skip, NULL, FILE_CURRENT);
-        }
-        if (bGotFmt && bGotData) break;
-    }
-
-    if (!bGotFmt || !bGotData || !pData) goto cleanup;
-
-    ZeroMemory(&desc, sizeof(desc));
-    desc.dwSize = sizeof(desc);
-    desc.dwFlags = DSBCAPS_CTRLVOLUME;
-    desc.dwBufferBytes = dwDataSize;
-    desc.lpwfxFormat = &wfx;
-
-    if (!g_pDS) goto cleanup;
-    if (FAILED(g_pDS->CreateSoundBuffer(&desc, &pBuf, NULL)))
-    {
-        pBuf = NULL; goto cleanup;
-    }
-
-    if (SUCCEEDED(pBuf->Lock(0, dwDataSize, &pLock, &dwLock, NULL, NULL, 0)))
-    {
-        memcpy(pLock, pData, dwDataSize);
-        pBuf->Unlock(pLock, dwLock, NULL, 0);
-    }
-
-cleanup:
-    if (pData) free(pData);
-    CloseHandle(hFile);
-    return pBuf;
-}
+static IDirectSoundBuffer* s_sfx[AUDIO_SFX_MAX];
+static DWORD               s_sfxRate = 22050;
+static SfxCall             s_queue[SFX_QUEUE];
+static int                 s_queued = 0;
+static CRITICAL_SECTION    s_queueLock;     /* never held during a DS call  */
 
 /* =========================================================================
    Music streaming state
 ========================================================================= */
 
 static IDirectSoundBuffer* s_pMusicBuf = NULL;
-static BYTE* s_pMusicData = NULL;
-static DWORD               s_dwMusicSize = 0;
-static DWORD               s_dwMusicPos = 0;
-static mp3dec_t             s_mp3Dec;
+static HANDLE              s_hMusicThread = NULL;
+static LONG                s_bMusicStop = 0;
+static LONG                s_bPlaying = 0;
+static long                s_nMusicVolume = 0;
+static LONG                s_bNewVolume = 0;
+static int                 s_bDead = 0;     /* music thread wedged: leave all
+                                               music state alone for good   */
+static CRITICAL_SECTION    s_dsLock;
+static BYTE*               s_pRing = NULL;  /* AUDIO_STREAM_BUFSIZE bytes     */
+static mp3dec_t            s_mp3Dec;
+static short               s_pcm[MINIMP3_MAX_SAMPLES_PER_FRAME];
 
-static HANDLE               s_hMusicThread = NULL;
-static LONG                 s_bMusicStop = 0;
-static LONG                 s_bEOF = 0;
-static int                  s_nWriteHalf = 0;
-static CRITICAL_SECTION     s_cs;
+/* Ring write position, used by the music thread only */
+static DWORD  s_dwRingWrite = 0;
 
-/* PCM carry-over: leftover samples from a clipped frame boundary */
-static short s_pcmCarry[MINIMP3_MAX_SAMPLES_PER_FRAME * 2];
-static DWORD s_dwCarryBytes = 0;
-static int   s_nCarryChan = 2;
+/* Compressed window: s_pWindow[s_nWinPos .. s_nWinLen) is not decoded yet */
+static BYTE*  s_pWindow = NULL;         /* MP3_WINDOW + MP3_BLOCK bytes     */
+static BYTE*  s_pBlock = NULL;          /* filled by the loader             */
+static int    s_nWinPos = 0;
+static int    s_nWinLen = 0;
+
+/* Loader side.  The music thread may touch these only while no read is in
+   flight.                                                                  */
+static StreamJob s_readJob;
+static HANDLE    s_hMusicFile = INVALID_HANDLE_VALUE;
+static DWORD     s_dwBlockLen = 0;
+static int       s_bReading = 0;
 
 /* =========================================================================
    Streaming internals
 ========================================================================= */
 
-static void FillHalf(int nHalf)
+/* Loader thread: read the next block, and wrap at the end of the file      */
+static int RunMusicRead(StreamJob* job)
 {
-    void* pData1;
-    DWORD  dwLen1;
-    BYTE* pDst;
-    DWORD  dwFilled;
-    short  pcm[MINIMP3_MAX_SAMPLES_PER_FRAME * 2];
-
-    if (FAILED(s_pMusicBuf->Lock(
-        (DWORD)nHalf * AUDIO_STREAM_HALF, AUDIO_STREAM_HALF,
-        &pData1, &dwLen1, NULL, NULL, 0))) return;
-
-    pDst = (BYTE*)pData1;
-    dwFilled = 0;
-
-    EnterCriticalSection(&s_cs);
-
-    /* Drain carry-over from previous half boundary */
-    if (s_dwCarryBytes > 0)
+    DWORD got = 0;
+    (void)job;
+    s_dwBlockLen = 0;
+    if (!ReadFile(s_hMusicFile, s_pBlock, MP3_BLOCK, &got, NULL)) return 0;
+    if (got < MP3_BLOCK)
     {
-        DWORD canWrite = s_dwCarryBytes < dwLen1 ? s_dwCarryBytes : dwLen1;
-        memcpy(pDst, s_pcmCarry, canWrite);
-        dwFilled = canWrite;
-        if (canWrite < s_dwCarryBytes)
-            memmove(s_pcmCarry, (BYTE*)s_pcmCarry + canWrite,
-                s_dwCarryBytes - canWrite);
-        s_dwCarryBytes -= canWrite;
+        DWORD more = 0;
+        SetFilePointer(s_hMusicFile, 0, NULL, FILE_BEGIN);
+        if (!ReadFile(s_hMusicFile, s_pBlock + got, MP3_BLOCK - got, &more, NULL))
+            more = 0;
+        got += more;
     }
-
-    /* Decode new MP3 frames */
-    while (dwFilled < dwLen1)
-    {
-        mp3dec_frame_info_t info;
-        int   nSamples;
-        DWORD dwFrameBytes;
-        DWORD dwCanWrite;
-
-        if (s_dwMusicPos >= s_dwMusicSize)
-        {
-            /* Loop -- wrap back to start */
-            s_dwMusicPos = 0;
-            s_dwCarryBytes = 0;
-        }
-
-        nSamples = mp3dec_decode_frame(&s_mp3Dec,
-            s_pMusicData + s_dwMusicPos,
-            (int)(s_dwMusicSize - s_dwMusicPos),
-            pcm, &info);
-
-        if (info.frame_bytes > 0)
-            s_dwMusicPos += (DWORD)info.frame_bytes;
-        else
-            s_dwMusicPos = 0;
-
-        if (nSamples <= 0) continue;
-
-        dwFrameBytes = (DWORD)(nSamples * info.channels * (int)sizeof(short));
-        dwCanWrite = dwLen1 - dwFilled;
-
-        if (dwFrameBytes <= dwCanWrite)
-        {
-            memcpy(pDst + dwFilled, pcm, dwFrameBytes);
-            dwFilled += dwFrameBytes;
-        }
-        else
-        {
-            /* Frame straddles half boundary -- write what fits, carry rest */
-            memcpy(pDst + dwFilled, pcm, dwCanWrite);
-            dwFilled = dwLen1;
-            s_dwCarryBytes = dwFrameBytes - dwCanWrite;
-            s_nCarryChan = info.channels;
-            memcpy(s_pcmCarry, (BYTE*)pcm + dwCanWrite, s_dwCarryBytes);
-        }
-    }
-
-    LeaveCriticalSection(&s_cs);
-    s_pMusicBuf->Unlock(pData1, dwLen1, NULL, 0);
+    s_dwBlockLen = got;
+    return got > 0;
 }
 
-static DWORD WINAPI MusicThreadProc(LPVOID pParam)
+static void QueueRead(void)
 {
-    (void)pParam;
-    while (!InterlockedCompareExchange(&s_bMusicStop, 0, 0))
+    s_readJob.run = RunMusicRead;
+    s_readJob.priority = STREAM_PRI_MUSIC;
+    s_bReading = 1;
+    Stream_Submit(&s_readJob);
+}
+
+/* Take a finished block and queue the next one when there is room          */
+static void PumpInput_MP3(void)
+{
+    if (s_bReading)
     {
-        DWORD dwPlay, dwWrite, dwHalfStart, dwHalfEnd;
-
-        /* Service the Xbox DS mixer every loop */
-        DirectSoundDoWork();
-
-        if (!s_pMusicBuf) { Sleep(4); continue; }
-
-        dwHalfStart = (DWORD)s_nWriteHalf * AUDIO_STREAM_HALF;
-        dwHalfEnd = dwHalfStart + AUDIO_STREAM_HALF;
-
-        s_pMusicBuf->GetCurrentPosition(&dwPlay, &dwWrite);
-        if (dwPlay >= dwHalfStart && dwPlay < dwHalfEnd)
+        int r = Stream_Result(&s_readJob);
+        if (r == 0) return;
+        s_bReading = 0;
+        if (r > 0)
         {
-            Sleep(4); continue;
+            int left = s_nWinLen - s_nWinPos;
+            memmove(s_pWindow, s_pWindow + s_nWinPos, (size_t)left);
+            memcpy(s_pWindow + left, s_pBlock, s_dwBlockLen);
+            s_nWinPos = 0;
+            s_nWinLen = left + (int)s_dwBlockLen;
         }
+    }
+    if (s_nWinLen - s_nWinPos <= MP3_WINDOW - MP3_BLOCK) QueueRead();
+}
 
-        FillHalf(s_nWriteHalf);
-        s_nWriteHalf = 1 - s_nWriteHalf;
-        Sleep(4);
+/* Decode one frame into s_pcm.  Returns its size in bytes, or 0.           */
+static int DecodeFrame(mp3dec_frame_info_t* info)
+{
+    int tries, n;
+    for (tries = 0; tries < 8; tries++)
+    {
+        int avail = s_nWinLen - s_nWinPos;
+        if (avail < MP3_MIN_DECODE) return 0;   /* wait for the loader      */
+        n = mp3dec_decode_frame(&s_mp3Dec, s_pWindow + s_nWinPos, avail,
+            s_pcm, info);
+        /* Always move on, even through data that is not MP3                */
+        s_nWinPos += info->frame_bytes > 0 ? info->frame_bytes : 1;
+        if (n > 0) return n * info->channels * (int)sizeof(short);
     }
     return 0;
 }
 
+static void WriteRing(const void* data, int bytes)
+{
+    DWORD first = AUDIO_STREAM_BUFSIZE - s_dwRingWrite;
+    if (first > (DWORD)bytes) first = (DWORD)bytes;
+    memcpy(s_pRing + s_dwRingWrite, data, first);
+    memcpy(s_pRing, (const BYTE*)data + first, (DWORD)bytes - first);
+    s_dwRingWrite = (s_dwRingWrite + (DWORD)bytes) % AUDIO_STREAM_BUFSIZE;
+}
+
+/* Play what the game queued.  The caller holds s_dsLock.                   */
+static void ServiceSfx(void)
+{
+    SfxCall call[SFX_QUEUE];
+    int i, n;
+
+    EnterCriticalSection(&s_queueLock);
+    n = s_queued;
+    memcpy(call, s_queue, sizeof(SfxCall) * (size_t)n);
+    s_queued = 0;
+    LeaveCriticalSection(&s_queueLock);
+
+    for (i = 0; i < n; i++)
+    {
+        IDirectSoundBuffer* b = s_sfx[call[i].id];
+        b->SetVolume(call[i].volume);
+        b->SetFrequency(call[i].rate);
+        b->SetCurrentPosition(0);
+        b->Play(0, 0, 0);
+    }
+    if (InterlockedExchange(&s_bNewVolume, 0) && s_pMusicBuf)
+        s_pMusicBuf->SetVolume(s_nMusicVolume);
+}
+
+static DWORD WINAPI MusicThreadProc(LPVOID pParam)
+{
+    DWORD dwLastPlay = 0;
+    int   nQueued = (int)s_dwRingWrite;     /* decoded and not yet played   */
+    (void)pParam;
+
+    while (!InterlockedCompareExchange(&s_bMusicStop, 0, 0))
+    {
+        mp3dec_frame_info_t info;
+        DWORD dwPlay = dwLastPlay, dwWrite = dwLastPlay;
+        int   bytes;
+
+        /* Service the Xbox DS mixer every loop */
+        Trace_Phase(TRACE_MUSIC, "waiting for the DirectSound lock");
+        EnterCriticalSection(&s_dsLock);
+        Trace_Phase(TRACE_MUSIC, "DirectSoundDoWork");
+        DirectSoundDoWork();
+        Trace_Phase(TRACE_MUSIC, "GetCurrentPosition");
+        s_pMusicBuf->GetCurrentPosition(&dwPlay, &dwWrite);
+        Trace_Phase(TRACE_MUSIC, "playing sound effects");
+        ServiceSfx();
+        LeaveCriticalSection(&s_dsLock);
+
+        Trace_Phase(TRACE_MUSIC, "reading MP3 data");
+        PumpInput_MP3();
+        nQueued -= (int)((dwPlay + AUDIO_STREAM_BUFSIZE - dwLastPlay) %
+            AUDIO_STREAM_BUFSIZE);
+        dwLastPlay = dwPlay;
+        if (nQueued < 8192)
+        {
+            /* The disk fell far behind.  Play silence, not stale audio.    */
+            DWORD dwStart = (dwWrite + 4096) & ~3u;
+            s_dwRingWrite = dwStart % AUDIO_STREAM_BUFSIZE;
+            memset(s_pcm, 0, sizeof(s_pcm));
+            nQueued = (int)((s_dwRingWrite + AUDIO_STREAM_BUFSIZE - dwPlay) %
+                AUDIO_STREAM_BUFSIZE);
+            while (nQueued < 32768)
+            {
+                WriteRing(s_pcm, 4096);
+                nQueued += 4096;
+            }
+        }
+
+        if (nQueued + PCM_FRAME_MAX + 8192 < AUDIO_STREAM_BUFSIZE)
+        {
+            Trace_Phase(TRACE_MUSIC, "decoding");
+            bytes = DecodeFrame(&info);
+            if (bytes > 0)
+            {
+                WriteRing(s_pcm, bytes);
+                nQueued += bytes;
+            }
+        }
+        Trace_Phase(TRACE_MUSIC, "sleeping");
+        Sleep(4);
+    }
+    Trace_Phase(TRACE_MUSIC, "stopped");
+    return 0;
+}
+
+static void FreeMusicInput(void)
+{
+    if (s_hMusicFile != INVALID_HANDLE_VALUE) CloseHandle(s_hMusicFile);
+    if (s_pWindow) free(s_pWindow);
+    if (s_pBlock) free(s_pBlock);
+    s_hMusicFile = INVALID_HANDLE_VALUE;
+    s_pWindow = NULL;
+    s_pBlock = NULL;
+}
+
 static void StartStream(int nTrack)
 {
-    HANDLE              hFile;
-    DWORD               dwFileSize, dwRead;
-    short               pcm[MINIMP3_MAX_SAMPLES_PER_FRAME * 2];
     mp3dec_frame_info_t info;
     WAVEFORMATEX        wfx;
     DSBUFFERDESC        desc;
+    void*               p1;
+    DWORD               n1;
+    int                 i, bytes;
 
     Audio_MusicStop();
+    if (s_bDead || !g_pDS) return;
+    Trace("music: open");
 
-    hFile = CreateFile(s_szTracks[nTrack], GENERIC_READ, FILE_SHARE_READ,
-        NULL, OPEN_EXISTING, 0, NULL);
-    if (hFile == INVALID_HANDLE_VALUE) return;
+    s_hMusicFile = CreateFile(s_szTracks[nTrack], GENERIC_READ,
+        FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (s_hMusicFile == INVALID_HANDLE_VALUE) return;
+    s_pWindow = (BYTE*)malloc(MP3_WINDOW + MP3_BLOCK);
+    s_pBlock = (BYTE*)malloc(MP3_BLOCK);
+    if (!s_pWindow || !s_pBlock) { FreeMusicInput(); return; }
+    s_nWinPos = 0;
+    s_nWinLen = 0;
 
-    dwFileSize = GetFileSize(hFile, NULL);
-    if (!dwFileSize || dwFileSize == 0xFFFFFFFF)
+    /* First blocks and first frame, to learn the format                    */
+    QueueRead();
+    for (i = 0; i < 2; i++)
     {
-        CloseHandle(hFile); return;
+        Stream_Wait(&s_readJob);
+        PumpInput_MP3();                /* takes the block, queues the next */
     }
-
-    s_pMusicData = (BYTE*)malloc(dwFileSize);
-    if (!s_pMusicData) { CloseHandle(hFile); return; }
-
-    ReadFile(hFile, s_pMusicData, dwFileSize, &dwRead, NULL);
-    CloseHandle(hFile);
-    s_dwMusicSize = dwRead;
-    s_dwMusicPos = 0;
-
-    /* Probe format */
     mp3dec_init(&s_mp3Dec);
-    mp3dec_decode_frame(&s_mp3Dec, s_pMusicData, (int)s_dwMusicSize,
-        pcm, &info);
-    if (!info.hz || !info.channels)
+    bytes = DecodeFrame(&info);
+    if (bytes <= 0)
     {
-        free(s_pMusicData); s_pMusicData = NULL; return;
+        if (s_bReading) Stream_Cancel(&s_readJob);
+        s_bReading = 0;
+        FreeMusicInput();
+        return;
     }
-
-    /* Reset decoder for actual playback */
-    mp3dec_init(&s_mp3Dec);
-    s_dwMusicPos = 0;
-    s_dwCarryBytes = 0;
-    InterlockedExchange(&s_bEOF, 0);
 
     ZeroMemory(&wfx, sizeof(wfx));
     wfx.wFormatTag = WAVE_FORMAT_PCM;
@@ -337,16 +348,44 @@ static void StartStream(int nTrack)
     desc.dwBufferBytes = AUDIO_STREAM_BUFSIZE;
     desc.lpwfxFormat = &wfx;
 
+    Trace("music: create buffer");
+    p1 = NULL;
+    n1 = 0;
+    EnterCriticalSection(&s_dsLock);
     if (FAILED(g_pDS->CreateSoundBuffer(&desc, &s_pMusicBuf, NULL)))
+        s_pMusicBuf = NULL;
+    else if (SUCCEEDED(s_pMusicBuf->Lock(0, AUDIO_STREAM_BUFSIZE,
+        &p1, &n1, NULL, NULL, 0)))
+        s_pMusicBuf->Unlock(p1, n1, NULL, 0);
+    LeaveCriticalSection(&s_dsLock);
+
+    if (!s_pMusicBuf || !p1 || n1 < AUDIO_STREAM_BUFSIZE)
     {
-        free(s_pMusicData); s_pMusicData = NULL; return;
+        EnterCriticalSection(&s_dsLock);
+        if (s_pMusicBuf) { s_pMusicBuf->Release(); s_pMusicBuf = NULL; }
+        LeaveCriticalSection(&s_dsLock);
+        if (s_bReading) Stream_Cancel(&s_readJob);
+        s_bReading = 0;
+        FreeMusicInput();
+        return;
+    }
+    s_pRing = (BYTE*)p1;
+    memset(s_pRing, 0, AUDIO_STREAM_BUFSIZE);
+
+    /* A quarter of a second up front; the thread fills the rest            */
+    s_dwRingWrite = 0;
+    for (i = 0; bytes > 0 && i < 10; i++)
+    {
+        WriteRing(s_pcm, bytes);
+        bytes = (i < 9) ? DecodeFrame(&info) : 0;
     }
 
-    s_nWriteHalf = 0;
-    FillHalf(0);
-    FillHalf(1);
-
+    Trace("music: play");
+    EnterCriticalSection(&s_dsLock);
+    s_pMusicBuf->SetVolume(s_nMusicVolume);
     s_pMusicBuf->Play(0, 0, DSBPLAY_LOOPING);
+    LeaveCriticalSection(&s_dsLock);
+    InterlockedExchange(&s_bPlaying, 1);
 
     InterlockedExchange(&s_bMusicStop, 0);
     s_hMusicThread = CreateThread(NULL, 0, MusicThreadProc, NULL, 0, NULL);
@@ -360,31 +399,35 @@ static void StartStream(int nTrack)
 
 void Audio_Init(void)
 {
-    int i;
     ZeroMemory(s_sfx, sizeof(s_sfx));
-    for (i = 0; i < AUDIO_SFX_MAX; i++) s_sfx[i].bUsed = 0;
-    InitializeCriticalSection(&s_cs);
+    InitializeCriticalSection(&s_queueLock);
+    InitializeCriticalSection(&s_dsLock);
     s_pMusicBuf = NULL;
-    s_pMusicData = NULL;
     s_hMusicThread = NULL;
     s_bMusicStop = 0;
-    s_bEOF = 0;
 }
 
 void Audio_Update(void)
 {
-    /* Reserved for future per-frame audio work (fade, ducking, etc.) */
+    /* Without music there is no music thread to do this                    */
+    if (s_hMusicThread || s_bDead || !g_pDS) return;
+    EnterCriticalSection(&s_dsLock);
+    DirectSoundDoWork();
+    ServiceSfx();
+    LeaveCriticalSection(&s_dsLock);
 }
 
 void Audio_Shutdown(void)
 {
     int i;
     Audio_MusicStop();
-    DeleteCriticalSection(&s_cs);
+    if (s_bDead) return;
     for (i = 0; i < AUDIO_SFX_MAX; i++)
     {
-        if (s_sfx[i].pBuf) { s_sfx[i].pBuf->Release(); s_sfx[i].pBuf = NULL; }
-        s_sfx[i].bUsed = 0;
+        if (!s_sfx[i]) continue;
+        s_sfx[i]->Stop();
+        s_sfx[i]->Release();
+        s_sfx[i] = NULL;
     }
 }
 
@@ -402,10 +445,24 @@ void Audio_MusicPlayOverworld(void)
 
 void Audio_MusicStop(void)
 {
+    int i;
+
+    if (s_bDead) return;
+    InterlockedExchange(&s_bPlaying, 0);
     if (s_hMusicThread)
     {
+        Trace("music: stopping the thread");
         InterlockedExchange(&s_bMusicStop, 1);
-        WaitForSingleObject(s_hMusicThread, 2000);
+        for (i = 0; WaitForSingleObject(s_hMusicThread, 250) != WAIT_OBJECT_0; i++)
+        {
+            Trace_Beat();
+            if (i < 12) continue;
+            /* Stuck inside DirectSound.  Releasing the buffer under a live
+               thread would lock the console, so play on without music.     */
+            Trace("*** music thread is wedged, music is off");
+            s_bDead = 1;
+            return;
+        }
         CloseHandle(s_hMusicThread);
         s_hMusicThread = NULL;
     }
@@ -413,73 +470,132 @@ void Audio_MusicStop(void)
 
     if (s_pMusicBuf)
     {
+        Trace("music: release buffer");
+        EnterCriticalSection(&s_dsLock);
         s_pMusicBuf->Stop();
+        DirectSoundDoWork();
         s_pMusicBuf->Release();
         s_pMusicBuf = NULL;
+        LeaveCriticalSection(&s_dsLock);
+        s_pRing = NULL;
     }
 
-    if (s_pMusicData)
+    if (s_bReading)
     {
-        free(s_pMusicData);
-        s_pMusicData = NULL;
+        Trace("music: cancel read");
+        Stream_Cancel(&s_readJob);
+        s_bReading = 0;
     }
-
-    s_dwMusicSize = 0;
-    s_dwMusicPos = 0;
-    s_dwCarryBytes = 0;
+    FreeMusicInput();
+    Trace("music: stopped");
 }
 
-void Audio_MusicVolume(int nVol)
+void Audio_MusicVolume(float db)
 {
-    if (s_pMusicBuf) s_pMusicBuf->SetVolume(VolToDB(nVol));
+    s_nMusicVolume = VolumeOf(db);
+    InterlockedExchange(&s_bNewVolume, 1);
 }
 
+/* Does not call DirectSound, so it cannot block */
 int Audio_MusicIsPlaying(void)
 {
-    DWORD dwStatus;
-    if (!s_pMusicBuf) return 0;
-    s_pMusicBuf->GetStatus(&dwStatus);
-    return (dwStatus & DSBSTATUS_PLAYING) ? 1 : 0;
+    return s_bDead || InterlockedCompareExchange(&s_bPlaying, 0, 0) != 0;
 }
 
-/* --- sfx ---------------------------------------------------------------- */
+/* --- sound effects ------------------------------------------------------ */
 
-int Audio_SfxLoad(const char* pszPath)
+int Audio_SfxLoad(const char* pszPath, int nExpected)
 {
-    IDirectSoundBuffer* pBuf;
+    typedef struct { char magic[4]; DWORD version, rate, count; } Head;
+    HANDLE       hf;
+    BYTE*        file = NULL;
+    DWORD        size, got = 0;
+    const Head*  h;
+    const DWORD* table;
+    WAVEFORMATEX wfx;
+    DSBUFFERDESC desc;
+    int          i, loaded = 0;
+
+    if (!g_pDS) return 0;
+    hf = CreateFile(pszPath, GENERIC_READ, FILE_SHARE_READ, NULL,
+        OPEN_EXISTING, 0, NULL);
+    if (hf == INVALID_HANDLE_VALUE) { Trace("no sfx.bin"); return 0; }
+    size = GetFileSize(hf, NULL);
+    if (size >= sizeof(Head) && size < 8 * 1024 * 1024) file = (BYTE*)malloc(size);
+    if (file && !ReadFile(hf, file, size, &got, NULL)) got = 0;
+    CloseHandle(hf);
+    if (!file) return 0;
+
+    h = (const Head*)file;
+    if (got != size || memcmp(h->magic, "XSFX", 4) || h->version != 1 ||
+        (int)h->count != nExpected || h->count > AUDIO_SFX_MAX ||
+        h->rate < 8000 || h->rate > 48000 || size < sizeof(Head) + h->count * 8)
+    {
+        Trace("sfx.bin does not match this build");
+        free(file);
+        return 0;
+    }
+    s_sfxRate = h->rate;
+    table = (const DWORD*)(file + sizeof(Head));
+
+    ZeroMemory(&wfx, sizeof(wfx));
+    wfx.wFormatTag = WAVE_FORMAT_PCM;
+    wfx.nChannels = 1;
+    wfx.nSamplesPerSec = h->rate;
+    wfx.wBitsPerSample = 16;
+    wfx.nBlockAlign = 2;
+    wfx.nAvgBytesPerSec = h->rate * 2;
+
+    EnterCriticalSection(&s_dsLock);
+    for (i = 0; i < nExpected; i++)
+    {
+        DWORD ofs = table[i * 2], bytes = table[i * 2 + 1], n = 0;
+        void* p = NULL;
+        if (!bytes || ofs > size || bytes > size - ofs) continue;
+        ZeroMemory(&desc, sizeof(desc));
+        desc.dwSize = sizeof(desc);
+        desc.dwFlags = DSBCAPS_CTRLVOLUME;
+        desc.dwBufferBytes = bytes;
+        desc.lpwfxFormat = &wfx;
+        if (FAILED(g_pDS->CreateSoundBuffer(&desc, &s_sfx[i], NULL)))
+        {
+            s_sfx[i] = NULL;
+            continue;
+        }
+        if (SUCCEEDED(s_sfx[i]->Lock(0, bytes, &p, &n, NULL, NULL, 0)) && n >= bytes)
+        {
+            memcpy(p, file + ofs, bytes);
+            s_sfx[i]->Unlock(p, n, NULL, 0);
+            loaded++;
+        }
+        else
+        {
+            s_sfx[i]->Release();
+            s_sfx[i] = NULL;
+        }
+    }
+    LeaveCriticalSection(&s_dsLock);
+    free(file);
+    TraceN("sounds loaded", loaded);
+    return loaded;
+}
+
+void Audio_SfxPlay(int id, float db, float pitch)
+{
+    SfxCall* c;
     int i;
-    for (i = 0; i < AUDIO_SFX_MAX; i++)
-        if (!s_sfx[i].bUsed) break;
-    if (i == AUDIO_SFX_MAX) return -1;
-    pBuf = LoadWAV(pszPath);
-    if (!pBuf) return -1;
-    s_sfx[i].pBuf = pBuf;
-    s_sfx[i].bUsed = 1;
-    return i;
-}
 
-void Audio_SfxPlay(int iSlot)
-{
-    if (iSlot < 0 || iSlot >= AUDIO_SFX_MAX || !s_sfx[iSlot].pBuf) return;
-    s_sfx[iSlot].pBuf->SetCurrentPosition(0);
-    s_sfx[iSlot].pBuf->Play(0, 0, 0);
-}
-
-void Audio_SfxPlayLooping(int iSlot)
-{
-    if (iSlot < 0 || iSlot >= AUDIO_SFX_MAX || !s_sfx[iSlot].pBuf) return;
-    s_sfx[iSlot].pBuf->SetCurrentPosition(0);
-    s_sfx[iSlot].pBuf->Play(0, 0, DSBPLAY_LOOPING);
-}
-
-void Audio_SfxStop(int iSlot)
-{
-    if (iSlot < 0 || iSlot >= AUDIO_SFX_MAX || !s_sfx[iSlot].pBuf) return;
-    s_sfx[iSlot].pBuf->Stop();
-}
-
-void Audio_SfxVolume(int iSlot, int nVol)
-{
-    if (iSlot < 0 || iSlot >= AUDIO_SFX_MAX || !s_sfx[iSlot].pBuf) return;
-    s_sfx[iSlot].pBuf->SetVolume(VolToDB(nVol));
+    if (id < 0 || id >= AUDIO_SFX_MAX || !s_sfx[id] || s_bDead) return;
+    EnterCriticalSection(&s_queueLock);
+    /* The same sound twice in a few milliseconds is one sound              */
+    for (i = 0; i < s_queued && s_queue[i].id != id; i++) {}
+    if (i < SFX_QUEUE)
+    {
+        c = &s_queue[i];
+        if (i == s_queued || VolumeOf(db) > c->volume) c->volume = VolumeOf(db);
+        c->id = id;
+        c->rate = (DWORD)((float)s_sfxRate * pitch);
+        if (i == s_queued) s_queued++;
+    }
+    LeaveCriticalSection(&s_queueLock);
 }

@@ -116,29 +116,22 @@ void mat_apply(float* data, float* matrix, int count, int offset, int stride)
     }
 }
 
-void frustum_planes(float planes[6][4], int radius, float* matrix)
+/* Planes from a combined view-projection matrix with D3D clip space
+   (0 <= z <= w).                                                           */
+void frustum_planes(float planes[6][4], float* m)
 {
-    float znear = 0.125f;
-    float zfar = (float)(radius * 32 + 64);
-    float* m = matrix;
-
-    planes[0][0] = m[3] + m[0];  planes[0][1] = m[7] + m[4];
-    planes[0][2] = m[11] + m[8];  planes[0][3] = m[15] + m[12];
-
-    planes[1][0] = m[3] - m[0];  planes[1][1] = m[7] - m[4];
-    planes[1][2] = m[11] - m[8];  planes[1][3] = m[15] - m[12];
-
-    planes[2][0] = m[3] + m[1];  planes[2][1] = m[7] + m[5];
-    planes[2][2] = m[11] + m[9];  planes[2][3] = m[15] + m[13];
-
-    planes[3][0] = m[3] - m[1];  planes[3][1] = m[7] - m[5];
-    planes[3][2] = m[11] - m[9];  planes[3][3] = m[15] - m[13];
-
-    planes[4][0] = znear * m[3] + m[2];  planes[4][1] = znear * m[7] + m[6];
-    planes[4][2] = znear * m[11] + m[10]; planes[4][3] = znear * m[15] + m[14];
-
-    planes[5][0] = zfar * m[3] - m[2];  planes[5][1] = zfar * m[7] - m[6];
-    planes[5][2] = zfar * m[11] - m[10]; planes[5][3] = zfar * m[15] - m[14];
+    int i;
+    for (i = 0; i < 4; i++)
+    {
+        float cx = m[i * 4 + 0], cy = m[i * 4 + 1];
+        float cz = m[i * 4 + 2], cw = m[i * 4 + 3];
+        planes[0][i] = cw + cx;     /* left   */
+        planes[1][i] = cw - cx;     /* right  */
+        planes[2][i] = cw + cy;     /* bottom */
+        planes[3][i] = cw - cy;     /* top    */
+        planes[4][i] = cz;          /* near   */
+        planes[5][i] = cw - cz;     /* far    */
+    }
 }
 
 void mat_frustum(
@@ -205,40 +198,38 @@ void set_matrix_2d(float* matrix, int width, int height)
     mat_ortho(matrix, 0, (float)width, 0, (float)height, -1.0f, 1.0f);
 }
 
-void set_matrix_3d(
-    float* matrix, int width, int height,
-    float x, float y, float z, float rx, float ry,
-    float fov, int ortho, int radius)
+/* Left-handed view matrix: eye-space z is positive in front of the camera,
+   which is what the D3D fog and depth setup expects.                       */
+void set_matrix_view(
+    float* matrix, float x, float y, float z, float rx, float ry)
 {
     float a[16], b[16];
-    float aspect = (float)width / (float)height;
-    float znear = 0.125f;
-    float zfar = (float)(radius * 32 + 64);
+    int   i;
 
-    mat_identity(a);
-    mat_translate(b, -x, -y, -z);
-    mat_multiply(a, b, a);
+    mat_translate(a, -x, -y, -z);
     mat_rotate(b, cosf(rx), 0, sinf(rx), ry);
     mat_multiply(a, b, a);
     mat_rotate(b, 0, 1, 0, -rx);
     mat_multiply(a, b, a);
+    for (i = 0; i < 16; i++) matrix[i] = a[i];
+    for (i = 0; i < 4; i++)  matrix[i * 4 + 2] = -matrix[i * 4 + 2];
+}
 
-    if (ortho)
-    {
-        int size = ortho;
-        mat_ortho(b,
-            -(float)size * aspect, (float)size * aspect,
-            -(float)size, (float)size,
-            -zfar, zfar);
-    }
-    else
-    {
-        mat_perspective(b, fov, aspect, znear, zfar);
-    }
-
-    mat_multiply(a, b, a);
-    mat_identity(matrix);
-    mat_multiply(matrix, a, matrix);
+/* Left-handed perspective with D3D depth (0 at znear, 1 at zfar).
+   The GL-style mat_perspective() maps znear to -1, so D3D clipped
+   everything closer than about 2 * znear.                                  */
+void set_matrix_proj(
+    float* matrix, int width, int height, float fov,
+    float znear, float zfar)
+{
+    float t = tanf(fov * PI / 360.0f);
+    int   i;
+    for (i = 0; i < 16; i++) matrix[i] = 0.0f;
+    matrix[0] = (float)height / ((float)width * t);
+    matrix[5] = 1.0f / t;
+    matrix[10] = zfar / (zfar - znear);
+    matrix[11] = 1.0f;
+    matrix[14] = -znear * zfar / (zfar - znear);
 }
 
 void set_matrix_item(float* matrix, int width, int height, int scale)

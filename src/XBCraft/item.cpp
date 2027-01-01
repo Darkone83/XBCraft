@@ -13,6 +13,8 @@ extern const int items[] = {
     SNOW, GLASS, COBBLE, LIGHT_STONE, DARK_STONE, CHEST, LEAVES,
     TALL_GRASS, YELLOW_FLOWER, RED_FLOWER, PURPLE_FLOWER,
     SUN_FLOWER, WHITE_FLOWER, BLUE_FLOWER,
+    TORCH, WORKBENCH, FURNACE, ITEM_DOOR, ITEM_FENCE, ITEM_GATE,
+    ITEM_BUCKET, ITEM_WATER_BUCKET, ITEM_SAPLING, ITEM_SEEDS, ITEM_BEDROLL,
     COLOR_00, COLOR_01, COLOR_02, COLOR_03, COLOR_04, COLOR_05,
     COLOR_06, COLOR_07, COLOR_08, COLOR_09, COLOR_10, COLOR_11,
     COLOR_12, COLOR_13, COLOR_14, COLOR_15, COLOR_16, COLOR_17,
@@ -50,11 +52,14 @@ extern const int blocks[256][6] = {
     {  0,  0,  0,  0,  0,  0}, /* 21 - sun flower   */
     {  0,  0,  0,  0,  0,  0}, /* 22 - white flower */
     {  0,  0,  0,  0,  0,  0}, /* 23 - blue flower  */
-    /* 24-31: unused */
+    { 64, 64, 64, 64, 64, 64}, /* 24 - coal ore     */
+    { 65, 65, 65, 65, 65, 65}, /* 25 - iron ore     */
+    { 67, 67, 66,  7, 67, 67}, /* 26 - workbench    */
+    { 69, 69, 70, 70, 68, 69}, /* 27 - furnace      */
+    {  0,  0,  0,  0,  0,  0}, /* 28 - torch        (plant, no cube faces) */
+    /* 29-31: unused */
     {  0,  0,  0,  0,  0,  0}, {  0,  0,  0,  0,  0,  0},
-    {  0,  0,  0,  0,  0,  0}, {  0,  0,  0,  0,  0,  0},
-    {  0,  0,  0,  0,  0,  0}, {  0,  0,  0,  0,  0,  0},
-    {  0,  0,  0,  0,  0,  0}, {  0,  0,  0,  0,  0,  0},
+    {  0,  0,  0,  0,  0,  0},
     /* 32-63: colour blocks */
     {176,176,176,176,176,176}, {177,177,177,177,177,177},
     {178,178,178,178,178,178}, {179,179,179,179,179,179},
@@ -85,8 +90,10 @@ extern const int plants[256] = {
     51, /* 20 - purple flower */
     52, /* 21 - sun flower   */
     53, /* 22 - white flower */
-    54  /* 23 - blue flower  */
-    /* 24-255: zero-initialised */
+    54, /* 23 - blue flower  */
+    0, 0, 0, 0,
+    71  /* 28 - torch        */
+    /* 29-255: zero-initialised */
 };
 
 int is_plant(int w)
@@ -100,6 +107,9 @@ int is_plant(int w)
     case SUN_FLOWER:
     case WHITE_FLOWER:
     case BLUE_FLOWER:
+    case TORCH:
+    case SAPLING:
+    case CROP: case CROP + 1: case CROP + 2: case CROP_RIPE:
         return 1;
     default:
         return 0;
@@ -109,8 +119,10 @@ int is_plant(int w)
 int is_obstacle(int w)
 {
     w = ABS(w);
-    if (is_plant(w))
+    if (is_plant(w) || is_water(w) || w == BEDROLL)
         return 0;
+    if (is_door(w)) return !(w & DOOR_OPEN);
+    if (is_gate(w)) return !(w & GATE_OPEN);
     switch (w)
     {
     case EMPTY:
@@ -126,13 +138,14 @@ int is_transparent(int w)
     if (w == EMPTY)
         return 1;
     w = ABS(w);
-    if (is_plant(w))
+    if (is_plant(w) || is_water(w) || is_shape(w))
         return 1;
     switch (w)
     {
     case EMPTY:
     case GLASS:
     case LEAVES:
+    case LEAVES_PLACED:
         return 1;
     default:
         return 0;
@@ -141,6 +154,7 @@ int is_transparent(int w)
 
 int is_destructable(int w)
 {
+    if (is_water(w)) return 0;
     switch (w)
     {
     case EMPTY:
@@ -149,4 +163,51 @@ int is_destructable(int w)
     default:
         return 1;
     }
+}
+
+int item_tile(int id)
+{
+    if (id >= ITEM_WOOD_SWORD) return TILE_ITEM_MORE + (id - ITEM_WOOD_SWORD);
+    if (id >= ITEM_FIRST)      return TILE_ITEM_FIRST + (id - ITEM_FIRST);
+    if (is_plant(id))          return plant_tile(id);
+    return -1;
+}
+
+int is_water(int w) { return w >= WATER && w <= WATER_LAST; }
+int is_door(int w)  { return w >= DOOR && w < DOOR + 8; }
+int is_gate(int w)  { return w >= GATE && w < GATE + 4; }
+int is_crop(int w)  { return w >= CROP && w <= CROP_RIPE; }
+
+int is_shape(int w)
+{
+    return is_door(w) || is_gate(w) || w == FENCE || w == BEDROLL;
+}
+
+int plant_tile(int w)
+{
+    switch (w)
+    {
+    case SAPLING:   return 118;
+    case CROP:      return 77;
+    case CROP + 1:  return 78;
+    case CROP + 2:  return 79;
+    case CROP_RIPE: return 95;
+    }
+    return plants[w];
+}
+
+int item_places(int id)
+{
+    switch (id)
+    {
+    case ITEM_DOOR:    return DOOR;
+    case ITEM_FENCE:   return FENCE;
+    case ITEM_GATE:    return GATE;
+    case ITEM_BEDROLL: return BEDROLL;
+    case ITEM_SEEDS:   return CROP;
+    case ITEM_SAPLING: return SAPLING;
+    case LEAVES:       return LEAVES_PLACED;
+    case CLOUD:        return EMPTY;
+    }
+    return id < ITEM_FIRST ? id : EMPTY;
 }

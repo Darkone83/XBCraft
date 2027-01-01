@@ -1,29 +1,43 @@
 /*---------------------------------------------------------------------------
-    CraftXB - chunks.cpp
-    Chunk pool management, mesh building, and draw calls.
+    XbCraft - chunks.cpp
+    Chunk streaming, mesh building, the block atlas, and world draw calls.
 
-    Mesh building uses a pre-built opaque cache (char array covering the
-    chunk + 1-block border from cardinal neighbours) for O(1) face
-    visibility lookups -- same approach as original Craft compute_chunk()
-    but simplified:
-      - No per-corner AO    (AO arrays all zero; face brightness is baked
-                             into vertex diffuse by cube.c s_faceBrightness)
-      - No torch light fill (light arrays all zero for the demo)
-      - No sky shading      (no highest[] pass needed)
+    Streaming
+        Chunks live in a 16x16 table indexed by the low bits of (p,q), so
+        lookup is O(1).  Each frame, Chunks_Update() spends up to
+        STREAM_BUDGET_MS generating terrain and building meshes, nearest
+        chunk first.  Chunks that the player edits are rebuilt in the same
+        frame, outside the budget.
 
-    Geometry is split into two vertex buffers per chunk:
-      vb   -- solid blocks (D3DPT_TRIANGLELIST, backface culled CCW)
-      pvb  -- plant billboards (D3DPT_TRIANGLELIST, cull disabled)
+    Tiers
+        Unpacked  80 KB array.  Chunks near the player, and chunks that are
+                  waiting to be meshed.
+        Packed    RLE in RAM, 5 to 15 KB.  Chunks that are only looked at.
+                  Any block access unpacks them again.
+        On disk   Edited chunks outside the delete radius.  Chunks that were
+                  never edited are regenerated instead.
+        Disk access happens on the loader thread (stream.h).
 
-    Staging buffers and the opaque cache are heap-allocated once at init
-    and reused across all rebuilds (avoids BSS issues and per-frame allocs).
+    Meshing
+        A chunk is meshed only when its eight neighbours are loaded.  Their
+        blocks decide which edge faces are visible and how light falls into
+        the chunk.  The mesher copies all blocks within 15 blocks of the
+        chunk into one region, bakes the light (light.h), and emits visible
+        faces as quads.  Corner colours average the light of the cells around
+        the corner, which gives soft shadows.
+
+    Each chunk has one vertex buffer with four ranges:
+        opaque   alpha test off, backface culling on
+        cutout   glass and leaves: alpha test on, backface culling on
+        plants   alpha test on, culling off
+        water    blended, drawn last, after mobs and dropped items
+    Doors, fences, and other small blocks (shape.h) are in the opaque and
+    cutout ranges.
 
     Matrix note:
-      set_matrix_3d() from matrix.c produces a column-major OpenGL matrix.
-      Passing it directly to D3D8 SetTransform() -- which reads row-major --
-      is equivalent to transposing.  Since D3D8 applies (input * M) and
-      OpenGL applies (M * v), the layout mismatch performs the correct
-      transform.  No explicit transpose is needed.
+      matrix.cpp stores column-major matrices for column vectors.  D3D8
+      reads row-major matrices for row vectors.  The two layouts are the
+      same in memory, so no transpose is needed.
 ---------------------------------------------------------------------------*/
 
 #include <xtl.h>
@@ -35,15 +49,21 @@
 
 #include "chunks.h"
 #include "config.h"
+#include "game.h"
 #include "render.h"
 #include "cube.h"
 #include "item.h"
-#include "map.h"
+#include "grid.h"
 #include "matrix.h"
 #include "util.h"
 #include "world.h"
 #include "db.h"
 #include "chunkcache.h"
+#include "atlas_png.h"
+#include "voxel.h"
+#include "shape.h"
+#include "trace.h"
+#include "light.h"
 
 /* Runtime feature toggles -- defined in main.cpp                         */
 extern int g_show_plants;
@@ -54,27 +74,26 @@ extern int g_show_clouds;
    Constants
 ========================================================================= */
 
-/* Staging buffer vertex caps -- one-time heap allocations at init */
-#define CHUNK_MAX_SOLID_VERTS  32768
-#define CHUNK_MAX_PLANT_VERTS   4096
+/* Staging buffer: opaque quads grow up from the start, cutout quads grow
+   down from the end.  Plants have their own buffer.                      */
+#define STAGE_MAX_QUADS   16384
+#define PLANT_MAX_QUADS    3072     /* plants grow up, water grows down   */
+#define QUAD_FLOATS       (4 * CRAFT_VERT_FLOATS)
 
-/* Opaque cache covers chunk (0..CHUNK_SIZE-1) + 1-block border each side */
-#define CACHE_XZ   (CHUNK_SIZE + 2)         /* 34  */
-#define CACHE_Y    258                       /* world height + 2 padding   */
-#define CACHE_SIZE (CACHE_XZ * CACHE_Y * CACHE_XZ)
+/* Mesher classes                                                         */
+#define CLASS_AIR     0
+#define CLASS_OPAQUE  1
+#define CLASS_CUTOUT  2
+#define CLASS_PLANT   3
+#define CLASS_SHAPE   4     /* boxes from shape.cpp                        */
+#define CLASS_WATER   5
+#define ID_FLOOR      255   /* opaque filler under the world              */
 
-/* Convert local chunk-relative coordinates to cache index.
-   x in [-1 .. CHUNK_SIZE], y in [0 .. CACHE_Y-1], z in [-1 .. CHUNK_SIZE] */
-#define CACHE_IDX(y, x, z) \
-    ((y) * CACHE_XZ * CACHE_XZ + ((x) + 1) * CACHE_XZ + ((z) + 1))
+#define GEN_COLUMNS_PER_STEP  2
 
-   /* Initial hash map capacities (power-of-2 minus 1) */
-#define CHUNK_MAP_MASK    0x07ff   /* 2047 block map slots (~8KB initial)  */
-#define CHUNK_LIGHT_MASK  0x000f   /* 15    light map slots (sparse)       */
-
-/* World vertical bounds */
-#define WORLD_Y_MIN  0
-#define WORLD_Y_MAX  256
+#define KEEP_RADIUS    2        /* chunks this close stay unpacked          */
+#define UNPACKED_SOFT  40       /* above this, packing goes before loading  */
+#define LIGHT_RADIUS   1        /* chunks this close keep their light       */
 
 /* =========================================================================
    Chunk struct
@@ -83,26 +102,48 @@ extern int g_show_clouds;
 typedef struct {
     int  p, q;      /* chunk grid coordinates                              */
     int  active;    /* 1 = slot in use                                     */
-    int  dirty;     /* 1 = VBs need rebuild before next draw               */
-    Map  map;       /* block type data                                     */
-    Map  lights;    /* torch light data (sparse)                           */
-    IDirect3DVertexBuffer8* vb;   /* solid geometry                       */
-    IDirect3DVertexBuffer8* pvb;  /* plant billboard geometry              */
-    int  vb_verts;  /* vertex count in vb  (0 if vb == NULL)              */
-    int  pvb_verts; /* vertex count in pvb (0 if pvb == NULL)             */
+    int  gen_x;     /* next local column to generate; CHUNK_SIZE = ready   */
+    int  dirty;     /* 1 = mesh is out of date                             */
+    int  urgent;    /* 1 = rebuild this frame (player edit)                */
+    int  modified;  /* 1 = blocks differ from what is on disk              */
+    int  edited;    /* 1 = blocks differ from what was generated           */
+    int  top;       /* one past the highest row, valid in every tier       */
+    BlockGrid grid; /* grid.data is NULL while packed or loading           */
+    unsigned char* packed;
+    int  packed_size;
+    CCRead* read;   /* load in progress                                    */
+    unsigned char* light;   /* baked light, near chunks only; same layout
+                               as grid.data, light_rows layers             */
+    int  light_rows;
+    IDirect3DVertexBuffer8* vb;
+    int  n_opaque, n_cutout, n_plant, n_water;      /* vertex counts       */
 } Chunk;
+
+#define CHUNK_READY(c) ((c)->gen_x >= CHUNK_SIZE)
 
 /* =========================================================================
    Module state
 ========================================================================= */
 
-static Chunk              s_chunks[MAX_CHUNKS];
+static Chunk              s_chunks[CHUNK_TABLE][CHUNK_TABLE];
+static Chunk* s_list = &s_chunks[0][0];
+#define CHUNK_SLOTS (CHUNK_TABLE * CHUNK_TABLE)
+
 static IDirect3DTexture8* s_pAtlas = NULL;
-static IDirect3DTexture8* s_pFont = NULL;
-static float* s_solid_buf = NULL;  /* CHUNK_MAX_SOLID_VERTS */
-static float* s_plant_buf = NULL;  /* CHUNK_MAX_PLANT_VERTS */
-static char* s_opaque = NULL;  /* CACHE_SIZE bytes      */
+static int s_generation = WORLD_GEN_LATEST;
+static float* s_stage = NULL;           /* STAGE_MAX_QUADS                 */
+static float* s_plant_stage = NULL;     /* PLANT_MAX_QUADS                 */
+static unsigned char s_class[256];      /* block id -> CLASS_*             */
+static int   s_corner_step[6][4][2];    /* region steps to the two cells
+                                           beside each face corner         */
+static int   s_face_step[6];            /* region step out of each face    */
 static int   s_discarding_chunks = 0;
+static int   s_survival_world = 0;      /* layers and ore under the surface */
+static int   s_dropped_quads = 0;       /* quads lost to a full stage      */
+static ChunkStats s_stats;
+static int   s_world_on = 0;            /* a world is loaded               */
+static int   s_pp = 0, s_pq = 0;        /* chunk the player is in          */
+static int   s_render_r = VIEW_DIST_DEFAULT;
 
 /* =========================================================================
    Internal helpers
@@ -128,308 +169,641 @@ static int chunk_dist(int p1, int q1, int p2, int q2)
     return dp > dq ? dp : dq;
 }
 
-/* Find active chunk by coordinates -- O(MAX_CHUNKS) */
+#define CHUNK_SLOT(p, q) \
+    (&s_chunks[(p) & (CHUNK_TABLE - 1)][(q) & (CHUNK_TABLE - 1)])
+
+/* Active chunk at (p,q), which may still be generating */
 static Chunk* Chunk_Find(int p, int q)
 {
-    int i;
-    for (i = 0; i < MAX_CHUNKS; i++)
-    {
-        if (s_chunks[i].active &&
-            s_chunks[i].p == p &&
-            s_chunks[i].q == q)
-            return &s_chunks[i];
-    }
-    return NULL;
+    Chunk* c = CHUNK_SLOT(p, q);
+    return (c->active && c->p == p && c->q == q) ? c : NULL;
 }
 
-/* Find a free (inactive) pool slot */
-static Chunk* Chunk_FindFree(void)
+/* Active chunk at (p,q) with all of its blocks, or NULL */
+static Chunk* Chunk_FindReady(int p, int q)
 {
-    int i;
-    for (i = 0; i < MAX_CHUNKS; i++)
-        if (!s_chunks[i].active) return &s_chunks[i];
-    return NULL;
+    Chunk* c = Chunk_Find(p, q);
+    return (c && CHUNK_READY(c)) ? c : NULL;
 }
 
-/* Find the active chunk furthest from (pp, pq) -- for pool eviction */
-static Chunk* Chunk_FindFurthest(int pp, int pq)
+/* Make sure that the blocks are unpacked.  Returns 0 if that failed.      */
+static int Chunk_Unpack(Chunk* c)
 {
-    Chunk* worst = NULL;
-    int    worst_dist = 0;
-    int    i, d;
-    for (i = 0; i < MAX_CHUNKS; i++)
+    if (c->grid.data) return 1;
+    if (!c->packed) return 0;
+    if (!grid_alloc(&c->grid, c->p * CHUNK_SIZE, c->q * CHUNK_SIZE)) return 0;
+    if (!ChunkCache_Unpack(c->packed, c->packed_size, &c->grid))
     {
-        if (!s_chunks[i].active) continue;
-        d = chunk_dist(s_chunks[i].p, s_chunks[i].q, pp, pq);
-        if (d > worst_dist) { worst_dist = d; worst = &s_chunks[i]; }
+        grid_free(&c->grid);
+        return 0;
     }
-    return worst;
+    free(c->packed);
+    c->packed = NULL;
+    return 1;
 }
 
-/* Release chunk VBs and maps, zero the slot */
-static void Chunk_Free(Chunk* chunk)
+static int Chunk_Pack(Chunk* c)
 {
-    /* Write back to cache if player modified this chunk.  Suppressed for
-       New Game, where old in-memory chunks must not be written into the
-       newly-created chunks.dat. */
-    if (!s_discarding_chunks && chunk->dirty && chunk->active)
+    c->packed = ChunkCache_Pack(&c->grid, &c->packed_size);
+    if (!c->packed) return 0;
+    grid_free(&c->grid);
+    return 1;
+}
+
+/* Ready chunk at (p,q) with its blocks unpacked, or NULL */
+static Chunk* Chunk_FindBlocks(int p, int q)
+{
+    Chunk* c = Chunk_FindReady(p, q);
+    return (c && Chunk_Unpack(c)) ? c : NULL;
+}
+
+/* Queue a modified chunk for writing */
+static void Chunk_Store(Chunk* c)
+{
+    unsigned char* data;
+    int size;
+
+    if (!c->modified || !CHUNK_READY(c)) return;
+    if (c->packed)
     {
-        ChunkCache_Store(chunk->p, chunk->q, &chunk->map);
+        if (ChunkCache_Write(c->p, c->q, c->packed, c->packed_size))
+            c->modified = 0;
+        return;
     }
-    if (chunk->vb) { chunk->vb->Release();  chunk->vb = NULL; }
-    if (chunk->pvb) { chunk->pvb->Release(); chunk->pvb = NULL; }
-    map_free(&chunk->map);
-    map_free(&chunk->lights);
-    memset(chunk, 0, sizeof(Chunk));
+    data = ChunkCache_Pack(&c->grid, &size);
+    if (!data) return;
+    if (ChunkCache_Write(c->p, c->q, data, size)) c->modified = 0;
+    free(data);
+}
+
+/* Save edits, release resources, and zero the slot.  Saving is suppressed
+   for New Game, where old chunks must not end up in the new chunks.dat.   */
+static void Chunk_Free(Chunk* c)
+{
+    if (!s_discarding_chunks) Chunk_Store(c);
+    if (c->read) ChunkCache_CancelRead(c->read);
+    if (c->vb) c->vb->Release();
+    if (c->packed) free(c->packed);
+    if (c->light) free(c->light);
+    grid_free(&c->grid);
+    memset(c, 0, sizeof(Chunk));
 }
 
 /* =========================================================================
-   World gen callback and block queries
+   Block queries
 ========================================================================= */
 
-static void WorldCallback(int x, int y, int z, int w, void* arg)
+/* 1 if the settings menu has turned this block type off.  Hidden blocks are
+   not drawn, not solid, and cannot be targeted.  Survival needs wood and
+   apples, so it always shows trees and plants.                            */
+int Chunks_IsHidden(int w)
 {
-    Map* map = (Map*)arg;
-    if (y < WORLD_Y_MIN || y >= WORLD_Y_MAX) return;
-    map_set(map, x, y, z, w);
+    if (w == CLOUD) return !g_show_clouds;
+    if (g_game_mode == MODE_SURVIVAL) return 0;
+    if (w == WOOD || w == LEAVES) return !g_show_trees;
+    if (is_plant(w) && w < WATER && w != TORCH) return !g_show_plants;
+    return 0;
 }
 
-/* Get opaque block type at world position -- used by public Chunks_GetBlock */
 int Chunks_GetBlock(int x, int y, int z)
 {
-    Chunk* c;
-    int w;
-    if (y < WORLD_Y_MIN || y >= WORLD_Y_MAX) return 0;
-    c = Chunk_Find(chunked(x), chunked(z));
-    if (!c) return 0;
-    w = map_get(&c->map, x, y, z);
-    return ABS(w);
+    Chunk* c = Chunk_FindBlocks(chunked(x), chunked(z));
+    return c ? grid_get(&c->grid, x, y, z) : 0;
+}
+
+int Chunks_IsLoaded(int x, int z)
+{
+    return Chunk_FindReady(chunked(x), chunked(z)) != NULL;
 }
 
 int Chunks_HighestBlock(int x, int z)
 {
+    Chunk* c = Chunk_FindBlocks(chunked(x), chunked(z));
     int y;
-    for (y = WORLD_Y_MAX - 1; y >= WORLD_Y_MIN; y--)
+    if (!c) return WORLD_Y_MIN;
+    for (y = c->grid.top - 1; y >= WORLD_Y_MIN; y--)
     {
-        int w = Chunks_GetBlock(x, y, z);
-        if (w != 0 && !is_plant(w))
+        int w = grid_get(&c->grid, x, y, z);
+        if (is_obstacle(w) && !Chunks_IsHidden(w))
             return y;
     }
     return WORLD_Y_MIN;
 }
 
 /* =========================================================================
-   Opaque cache
+   Mesh building
 ========================================================================= */
 
-/* Fill s_opaque cache from one map.
-   base_p / base_q = current chunk coordinates (for local offset calc).   */
-static void CacheFillMap(Map* map, int base_p, int base_q)
+static void SetupClasses(void)
 {
-    int bp = base_p * CHUNK_SIZE;
-    int bq = base_q * CHUNK_SIZE;
-
-    MAP_FOR_EACH(map, ex, ey, ez, ew) {
-        int lx = ex - bp;
-        int lz = ez - bq;
-        int w = ABS(ew);
-
-        if (lx < -1 || lx > CHUNK_SIZE) continue;
-        if (lz < -1 || lz > CHUNK_SIZE) continue;
-        if (ey < 0 || ey >= CACHE_Y)   continue;
-
-        if (!is_transparent(w))
-            s_opaque[CACHE_IDX(ey, lx, lz)] = 1;
-    } END_MAP_FOR_EACH;
-}
-
-/* =========================================================================
-   Chunk rebuild -- builds VBs from block data using the opaque cache
-========================================================================= */
-
-static void Chunk_Rebuild(Chunk* chunk)
-{
-    float  ao[6][4];
-    float  lt[6][4];
-    float* sd = s_solid_buf;
-    float* pd = s_plant_buf;
-    int    sv = 0;
-    int    pv = 0;
-    int    bp = chunk->p * CHUNK_SIZE;
-    int    bq = chunk->q * CHUNK_SIZE;
-
-    /* Pre-fetch cardinal neighbours (may be NULL if not loaded) */
-    Chunk* cnx = Chunk_Find(chunk->p - 1, chunk->q);
-    Chunk* cpx = Chunk_Find(chunk->p + 1, chunk->q);
-    Chunk* cnz = Chunk_Find(chunk->p, chunk->q - 1);
-    Chunk* cpz = Chunk_Find(chunk->p, chunk->q + 1);
-
-    /* Build opaque cache from this chunk + border blocks from neighbours  */
-    memset(s_opaque, 0, CACHE_SIZE);
-    CacheFillMap(&chunk->map, chunk->p, chunk->q);
-    if (cnx) CacheFillMap(&cnx->map, chunk->p, chunk->q);
-    if (cpx) CacheFillMap(&cpx->map, chunk->p, chunk->q);
-    if (cnz) CacheFillMap(&cnz->map, chunk->p, chunk->q);
-    if (cpz) CacheFillMap(&cpz->map, chunk->p, chunk->q);
-
-    /* Zero AO and light -- face brightness is baked in cube.c */
-    memset(ao, 0, sizeof(ao));
-    memset(lt, 0, sizeof(lt));
-
-    /* Iterate all blocks in this chunk */
-    MAP_FOR_EACH(&chunk->map, ex, ey, ez, ew) {
-        int w = ABS(ew);
-        int lx = ex - bp;
-        int lz = ez - bq;
-        int total, f1, f2, f3, f4, f5, f6;
-
-        /* Skip empty, padding, or out-of-bounds blocks */
-        if (w == EMPTY) continue;
-        if (ew <= 0)    continue;
-        if (ey < 0 || ey >= WORLD_Y_MAX) continue;
-        if (lx < 0 || lx >= CHUNK_SIZE)  continue;
-        if (lz < 0 || lz >= CHUNK_SIZE)  continue;
-
-        /* Render-level toggles -- data always in chunks.dat             */
-        if (!g_show_clouds && w == CLOUD) continue;
-        if (!g_show_trees && (w == 5 || w == 15)) continue;
-
-        if (is_plant(w))
-        {
-            /* Billboard -- 24 verts, no face visibility check needed */
-            if (pv + 24 > CHUNK_MAX_PLANT_VERTS) continue;
-
-            /* Deterministic pseudo-random rotation from block position */
-            {
-                float rot = (float)(((lx * 31 + lz * 97) & 0xFF) * 360 / 255);
-                make_plant(
-                    pd + pv * CRAFT_VERT_FLOATS,
-                    0.0f, 0.0f,
-                    (float)ex, (float)ey, (float)ez,
-                    0.5f, w, rot);
-                pv += 24;
-            }
-        }
-        else
-        {
-            /* Solid block -- face visibility from opaque cache            */
-            f1 = !s_opaque[CACHE_IDX(ey, lx - 1, lz)];  /* left   -X */
-            f2 = !s_opaque[CACHE_IDX(ey, lx + 1, lz)];  /* right  +X */
-            f3 = (ey < CACHE_Y - 1) ?
-                !s_opaque[CACHE_IDX(ey + 1, lx, lz)] : 1; /* top +Y */
-            f4 = (ey > 0 && ey > WORLD_Y_MIN) ?
-                !s_opaque[CACHE_IDX(ey - 1, lx, lz)] : 0; /* bot -Y */
-            f5 = !s_opaque[CACHE_IDX(ey, lx, lz - 1)];  /* front  -Z */
-            f6 = !s_opaque[CACHE_IDX(ey, lx, lz + 1)];  /* back   +Z */
-
-            total = f1 + f2 + f3 + f4 + f5 + f6;
-            if (total == 0) continue;
-            if (sv + total * 6 > CHUNK_MAX_SOLID_VERTS) continue;
-
-            make_cube(
-                sd + sv * CRAFT_VERT_FLOATS,
-                ao, lt,
-                f1, f2, f3, f4, f5, f6,
-                (float)ex, (float)ey, (float)ez,
-                0.5f, w);
-            sv += total * 6;
-        }
-    } END_MAP_FOR_EACH;
-
-    /* Release old VBs */
-    if (chunk->vb) { chunk->vb->Release();  chunk->vb = NULL; }
-    if (chunk->pvb) { chunk->pvb->Release(); chunk->pvb = NULL; }
-    chunk->vb_verts = 0;
-    chunk->pvb_verts = 0;
-
-    /* Upload solid VB */
-    if (sv > 0)
+    int w;
+    for (w = 0; w < 256; w++)
     {
-        UINT  bytes = (UINT)(sv * CRAFT_VERT_STRIDE);
-        BYTE* pData = NULL;
-        if (SUCCEEDED(g_pd3dDevice->CreateVertexBuffer(
-            bytes, 0, 0, 0, &chunk->vb)))
-        {
-            if (SUCCEEDED(chunk->vb->Lock(0, 0, &pData, 0)))
-            {
-                memcpy(pData, sd, bytes);
-                chunk->vb->Unlock();
-                chunk->vb_verts = sv;
-            }
-        }
+        int c = CLASS_OPAQUE;
+        if (w == EMPTY || Chunks_IsHidden(w)) c = CLASS_AIR;
+        else if (is_plant(w))                 c = CLASS_PLANT;
+        else if (is_shape(w))                 c = CLASS_SHAPE;
+        else if (is_water(w))                 c = CLASS_WATER;
+        else if (is_transparent(w))           c = CLASS_CUTOUT;
+        s_class[w] = (unsigned char)c;
+
+        /* Clouds do not cast shadows; the sun would flicker as you walk    */
+        Light_SetBlock(w,
+            (c == CLASS_OPAQUE && w != CLOUD) ? PASS_NONE :
+            ((w == LEAVES || w == LEAVES_PLACED || is_water(w)) && c != CLASS_AIR) ?
+            PASS_DIFFUSE : PASS_ALL,
+            w == TORCH ? 14 : w == FURNACE ? 9 : 0);
     }
+    s_class[ID_FLOOR] = CLASS_OPAQUE;
 
-    /* Upload plant VB */
-    if (pv > 0)
+    /* The cells that touch a face corner, as steps in the light region     */
     {
-        UINT  bytes = (UINT)(pv * CRAFT_VERT_STRIDE);
-        BYTE* pData = NULL;
-        if (SUCCEEDED(g_pd3dDevice->CreateVertexBuffer(
-            bytes, 0, 0, 0, &chunk->pvb)))
+        static const int axis[3] = { LIGHT_SIDE, LIGHT_LAYER, 1 };
+        int f, k;
+        for (f = 0; f < 6; f++)
         {
-            if (SUCCEEDED(chunk->pvb->Lock(0, 0, &pData, 0)))
+            int n = (f < 2) ? 0 : (f < 4) ? 1 : 2;      /* normal axis      */
+            int a = (n + 1) % 3, b = (n + 2) % 3;
+            s_face_step[f] = cube_corner(f, 0)[n] * axis[n];
+            for (k = 0; k < 4; k++)
             {
-                memcpy(pData, pd, bytes);
-                chunk->pvb->Unlock();
-                chunk->pvb_verts = pv;
+                s_corner_step[f][k][0] = cube_corner(f, k)[a] * axis[a];
+                s_corner_step[f][k][1] = cube_corner(f, k)[b] * axis[b];
             }
         }
     }
 }
 
+/* 1 if all eight chunks around (p,q) have their blocks */
+static int NeighboursReady(int p, int q)
+{
+    int dp, dq;
+    for (dp = -1; dp <= 1; dp++)
+        for (dq = -1; dq <= 1; dq++)
+            if (!Chunk_FindReady(p + dp, q + dq)) return 0;
+    return 1;
+}
+
+/* Copy the blocks of a chunk and its surroundings into the light region.
+   Returns the number of rows, or 0 if blocks or memory are missing.       */
+static int FillRegion(const Chunk* c, unsigned char** region, int* solid)
+{
+    static const int from[3] = { CHUNK_SIZE - LIGHT_PAD, 0, 0 };
+    static const int count[3] = { LIGHT_PAD, CHUNK_SIZE, LIGHT_PAD };
+    static const int to[3] = { -LIGHT_PAD, 0, CHUNK_SIZE };
+    Chunk* nb[3][3];
+    unsigned char* r;
+    int a, b, x, y, rows = 1;
+
+    *solid = 0;
+    for (a = 0; a < 3; a++)
+        for (b = 0; b < 3; b++)
+        {
+            nb[a][b] = Chunk_FindBlocks(c->p + a - 1, c->q + b - 1);
+            if (!nb[a][b]) return 0;
+            if (nb[a][b]->grid.top > rows) rows = nb[a][b]->grid.top;
+            if (nb[a][b]->grid.solid > *solid) *solid = nb[a][b]->grid.solid;
+        }
+    r = Light_Region(rows);
+    if (!r) return 0;
+
+    memset(r, ID_FLOOR, LIGHT_LAYER);
+    memset(r + LIGHT_LAYER, 0, (size_t)((rows + 1) * LIGHT_LAYER));
+    for (a = 0; a < 3; a++)
+        for (b = 0; b < 3; b++)
+        {
+            const BlockGrid* g = &nb[a][b]->grid;
+            for (y = 0; y < g->top; y++)
+                for (x = 0; x < count[a]; x++)
+                    memcpy(r + LIGHT_IDX(y, to[a] + x, to[b]),
+                        g->data + y * GRID_LAYER + (from[a] + x) * CHUNK_SIZE +
+                        from[b], (size_t)count[b]);
+        }
+    *region = r;
+    return rows;
+}
+
+/* Keep the light of a nearby chunk for Chunks_Light() */
+static void KeepLight(Chunk* c, const unsigned char* light, int rows)
+{
+    int x, y;
+    if (c->light && c->light_rows != rows) { free(c->light); c->light = NULL; }
+    if (!c->light) c->light = (unsigned char*)malloc((size_t)(rows * GRID_LAYER));
+    if (!c->light) return;
+    c->light_rows = rows;
+    for (y = 0; y < rows; y++)
+        for (x = 0; x < CHUNK_SIZE; x++)
+            memcpy(c->light + y * GRID_LAYER + x * CHUNK_SIZE,
+                light + LIGHT_IDX(y, x, 0), CHUNK_SIZE);
+}
+
+/* Sun and torch brightness (0 to 255 each) to a vertex colour */
+static DWORD LightColor(int sun, int torch)
+{
+#if LIGHT_COMBINER
+    return ((DWORD)torch << 24) | ((DWORD)sun << 16) | ((DWORD)sun << 8) | (DWORD)sun;
+#else
+    if (torch > sun) sun = torch;
+    return 0xFF000000 | ((DWORD)sun << 16) | ((DWORD)sun << 8) | (DWORD)sun;
+#endif
+}
+
+#define LIGHT_MIN  8        /* so that unlit caves are not pure black       */
+
+/* 1 if four cells in a row, and everything around them, are solid, so that
+   no face can be visible.  l points at the light of the first cell.       */
+static int Buried(const unsigned char* l)
+{
+#define WORD_AT(step) (*(const DWORD*)(l + (step)))
+    return (WORD_AT(0) & WORD_AT(-LIGHT_LAYER) & WORD_AT(LIGHT_LAYER) &
+        WORD_AT(-LIGHT_SIDE) & WORD_AT(LIGHT_SIDE) &
+        WORD_AT(-1) & WORD_AT(1)) == 0xFFFFFFFFu;
+#undef WORD_AT
+}
+
+/* Vertex colours for the four corners of one face.  cell is the light of the
+   cell in front of the face.                                              */
+static void FaceColors(const unsigned char* cell, int face, int shade, DWORD* out)
+{
+    /* Corner darkening by the number of open cells around it              */
+    static const int open_mul[5] = { 0, 120, 165, 210, 256 };
+    int k;
+
+    /* Faces in the open are all in full sun                               */
+    {
+        int a = s_corner_step[face][0][0], b = s_corner_step[face][0][1];
+        if ((cell[0] & cell[a] & cell[-a] & cell[b] & cell[-b] &
+            cell[a + b] & cell[a - b] & cell[b - a] & cell[-a - b]) == LIGHT_SKY &&
+            (cell[0] | cell[a] | cell[-a] | cell[b] | cell[-b] |
+            cell[a + b] | cell[a - b] | cell[b - a] | cell[-a - b]) == LIGHT_SKY)
+        {
+            out[0] = out[1] = out[2] = out[3] = LightColor(shade, LIGHT_MIN);
+            return;
+        }
+    }
+
+    for (k = 0; k < 4; k++)
+    {
+        int a = s_corner_step[face][k][0], b = s_corner_step[face][k][1];
+        int l0 = cell[0], l1 = cell[a], l2 = cell[b], l3 = cell[a + b];
+        int sun = l0 >> 4, torch = l0 & 15, n = 1, mul;
+
+        if (l1 != LIGHT_SOLID) { sun += l1 >> 4; torch += l1 & 15; n++; }
+        if (l2 != LIGHT_SOLID) { sun += l2 >> 4; torch += l2 & 15; n++; }
+        /* A cell behind two solid ones does not touch the corner          */
+        if (l3 != LIGHT_SOLID && (l1 != LIGHT_SOLID || l2 != LIGHT_SOLID))
+        {
+            sun += l3 >> 4; torch += l3 & 15; n++;
+        }
+        mul = open_mul[n] * shade;
+        sun = (g_lightCurve[sun * 4 / n] * mul) >> 16;
+        torch = torch ? (g_lightCurve[torch * 4 / n] * mul) >> 16 : 0;
+        if (torch < LIGHT_MIN) torch = LIGHT_MIN;
+        out[k] = LightColor(sun, torch);
+    }
+}
+
+/* Torches on a wall lean against it.  b points at the torch in the region. */
+static void PlaceTorch(const unsigned char* b, float* x, float* y, float* z)
+{
+    if (s_class[b[-LIGHT_LAYER]] == CLASS_OPAQUE) return;
+    *y += 0.15f;
+    if (s_class[b[-LIGHT_SIDE]] == CLASS_OPAQUE)     *x -= 0.38f;
+    else if (s_class[b[LIGHT_SIDE]] == CLASS_OPAQUE) *x += 0.38f;
+    else if (s_class[b[-1]] == CLASS_OPAQUE)         *z -= 0.38f;
+    else if (s_class[b[1]] == CLASS_OPAQUE)          *z += 0.38f;
+}
+
+/* Flat light on one face of a block that is not a full cube                */
+static DWORD CellColor(int l, int shade)
+{
+    int sun, torch;
+    if (l == LIGHT_SOLID) l = 0;
+    sun = g_lightCurve[(l >> 4) * 4] * shade / 255;
+    torch = (l & 15) ? g_lightCurve[(l & 15) * 4] * shade / 255 : 0;
+    return LightColor(sun, torch < LIGHT_MIN ? LIGHT_MIN : torch);
+}
+
+/* Returns the number of quads */
+static int MeshShape(const unsigned char* b, int light, int w,
+    float x, float y, float z, float* out)
+{
+    ShapeBox box[SHAPE_MAX];
+    DWORD    colors[6];
+    int      joins = 0, i, k, n, quads = 0;
+
+    if (w == FENCE)
+        joins = (Shape_Joins(b[-LIGHT_SIDE]) ? 1 : 0) | (Shape_Joins(b[LIGHT_SIDE]) ? 2 : 0) |
+            (Shape_Joins(b[-1]) ? 4 : 0) | (Shape_Joins(b[1]) ? 8 : 0);
+    for (i = 0; i < 6; i++) colors[i] = CellColor(light, cube_shade(i, w));
+    n = Shape_Boxes(w, joins, box);
+    for (k = 0; k < n; k++)
+        quads += make_box(out + quads * QUAD_FLOATS, box[k].faces, x, y, z,
+            box[k].lo, box[k].hi, box[k].tile, colors) / 4;
+    return quads;
+}
+
+/* Height of a water surface in sixteenths */
+static int WaterHeight(int w, int above)
+{
+    if (is_water(above)) return 16;
+    return 14 - 2 * (w - WATER);
+}
+
+static int MeshWater(const unsigned char* b, const unsigned char* l, int w,
+    float x, float y, float z, float* out)
+{
+    static const unsigned char tile[6] = { 72, 72, 72, 72, 72, 72 };
+    unsigned char lo[3] = { 0, 0, 0 }, hi[3] = { 16, 16, 16 };
+    DWORD colors[6];
+    int   h = WaterHeight(w, b[LIGHT_LAYER]), i, quads = 0;
+
+    for (i = 0; i < 6; i++)
+    {
+        int step = s_face_step[i], nb = b[step], from = 0;
+        int cls = s_class[nb];
+        if (cls == CLASS_OPAQUE && !(i == 2 && h < 16)) continue;
+        if (cls == CLASS_WATER)
+        {
+            /* Show the step down to shallower water */
+            if (i == 2 || i == 3) continue;
+            from = WaterHeight(nb, b[step + LIGHT_LAYER]);
+            if (from >= h) continue;
+        }
+        lo[1] = (unsigned char)from;
+        hi[1] = (unsigned char)h;
+        colors[i] = CellColor(l[i == 2 && cls != CLASS_OPAQUE ? step : 0],
+            i == 2 ? 255 : 210);
+        quads += make_box(out + quads * QUAD_FLOATS, 1 << i, x, y, z, lo, hi,
+            tile, colors) / 4;
+    }
+    return quads;
+}
+
+/* Returns 0 if a neighbour or memory is missing, in which case nothing
+   changes.                                                                */
+static int Chunk_Rebuild(Chunk* c)
+{
+    unsigned char* region;
+    const unsigned char* light;
+    int    top, rows, solid;
+    int    bx = c->p * CHUNK_SIZE;
+    int    bz = c->q * CHUNK_SIZE;
+    int    n_opaque = 0, n_cutout = 0, n_plant = 0, n_water = 0;   /* quads */
+    int    x, y, z;
+
+    if (!NeighboursReady(c->p, c->q)) return 0;
+    rows = FillRegion(c, &region, &solid);
+    if (!rows) return 0;
+    light = Light_Bake(rows, solid);
+    if (chunk_dist(c->p, c->q, s_pp, s_pq) <= LIGHT_RADIUS)
+        KeepLight(c, light, rows);
+    top = c->grid.top;
+    c->top = top;
+
+    for (y = 0; y < top; y++)
+    {
+        for (x = 0; x < CHUNK_SIZE; x++)
+        {
+            const unsigned char* b = region + LIGHT_IDX(y, x, 0);
+            for (z = 0; z < CHUNK_SIZE; z++, b++)
+            {
+                const unsigned char* l;
+                DWORD colors[24];
+                int w = *b;
+                int cls = s_class[w];
+                int nb[6];
+                int faces = 0, inner = 1, i, quads;
+
+                l = light + (b - region);
+                if ((z & 3) == 0 &&
+                    (*(const DWORD*)b == 0 || Buried(l)))
+                {
+                    /* Four cells of air or buried rock                     */
+                    z += 3;
+                    b += 3;
+                    continue;
+                }
+                if (cls == CLASS_AIR) continue;
+
+                if (cls == CLASS_PLANT)
+                {
+                    float fx = (float)(bx + x), fy = (float)y, fz = (float)(bz + z);
+                    DWORD color;
+                    if (n_plant + n_water + 2 > PLANT_MAX_QUADS) { s_dropped_quads += 2; continue; }
+                    if (w == TORCH)
+                    {
+                        PlaceTorch(b, &fx, &fy, &fz);
+                        color = LightColor(255, 255);
+                    }
+                    else
+                    {
+                        int torch = (*l & 15) ? g_lightCurve[(*l & 15) * 4] * 216 / 255 : 0;
+                        color = LightColor(g_lightCurve[(*l >> 4) * 4] * 216 / 255,
+                            torch < LIGHT_MIN ? LIGHT_MIN : torch);
+                    }
+                    make_plant(s_plant_stage + n_plant * QUAD_FLOATS,
+                        fx, fy, fz, 0.5f, w, x * 31 + z * 97, color);
+                    n_plant += 2;
+                    continue;
+                }
+
+                if (cls == CLASS_SHAPE || cls == CLASS_WATER)
+                {
+                    static float tmp[SHAPE_MAX * 6 * QUAD_FLOATS];
+                    float fx = (float)(bx + x), fy = (float)y, fz = (float)(bz + z);
+                    int   room;
+                    if (cls == CLASS_SHAPE)
+                    {
+                        quads = MeshShape(b, *l, w, fx, fy, fz, tmp);
+                        room = n_opaque + n_cutout + quads <= STAGE_MAX_QUADS;
+                        if (room) n_cutout += quads;
+                        if (room) memcpy(s_stage + (STAGE_MAX_QUADS - n_cutout) * QUAD_FLOATS,
+                            tmp, quads * QUAD_FLOATS * sizeof(float));
+                    }
+                    else
+                    {
+                        quads = MeshWater(b, l, w, fx, fy, fz, tmp);
+                        room = n_plant + n_water + quads <= PLANT_MAX_QUADS;
+                        if (room) n_water += quads;
+                        if (room) memcpy(s_plant_stage + (PLANT_MAX_QUADS - n_water) * QUAD_FLOATS,
+                            tmp, quads * QUAD_FLOATS * sizeof(float));
+                    }
+                    if (!room) s_dropped_quads += quads;
+                    continue;
+                }
+
+                for (i = 0; i < 6; i++)
+                {
+                    nb[i] = b[s_face_step[i]];
+                    if (s_class[nb[i]] == CLASS_OPAQUE) continue;
+                    if (nb[i] == w && w == GLASS) continue; /* one pane     */
+                    if (nb[i] != w) inner = 0;
+                    faces |= 1 << i;
+                }
+                if (!faces) continue;
+
+                /* Leaves deep inside a tree are never seen                 */
+                if ((w == LEAVES || w == LEAVES_PLACED) && inner) continue;
+
+                quads = 0;
+                for (i = 0; i < 6; i++)
+                {
+                    if (!(faces & (1 << i))) continue;
+                    FaceColors(l + s_face_step[i], i, cube_shade(i, w),
+                        colors + quads * 4);
+                    quads++;
+                }
+                if (n_opaque + n_cutout + quads > STAGE_MAX_QUADS)
+                {
+                    s_dropped_quads += quads;
+                    continue;
+                }
+                if (cls == CLASS_OPAQUE)
+                {
+                    make_cube(s_stage + n_opaque * QUAD_FLOATS, faces,
+                        (float)(bx + x), (float)y, (float)(bz + z), 0.5f, w, colors);
+                    n_opaque += quads;
+                }
+                else
+                {
+                    n_cutout += quads;
+                    make_cube(s_stage + (STAGE_MAX_QUADS - n_cutout) * QUAD_FLOATS,
+                        faces,
+                        (float)(bx + x), (float)y, (float)(bz + z), 0.5f, w, colors);
+                }
+            }
+        }
+    }
+
+    /* Upload */
+    if (c->vb) { c->vb->Release(); c->vb = NULL; }
+    c->n_opaque = c->n_cutout = c->n_plant = c->n_water = 0;
+    c->dirty = 0;
+    c->urgent = 0;
+    s_stats.rebuilds++;
+
+    if (n_opaque + n_cutout + n_plant + n_water > 0)
+    {
+        const UINT quad = 4 * CRAFT_VERT_STRIDE;
+        BYTE* pData = NULL;
+        if (FAILED(g_pd3dDevice->CreateVertexBuffer(
+            (UINT)(n_opaque + n_cutout + n_plant + n_water) * quad, 0, 0, 0, &c->vb)))
+        {
+            c->vb = NULL;
+            return 1;
+        }
+        if (SUCCEEDED(c->vb->Lock(0, 0, &pData, 0)))
+        {
+            memcpy(pData, s_stage, n_opaque * quad);
+            pData += n_opaque * quad;
+            memcpy(pData, s_stage + (STAGE_MAX_QUADS - n_cutout) * QUAD_FLOATS,
+                n_cutout * quad);
+            pData += n_cutout * quad;
+            memcpy(pData, s_plant_stage, n_plant * quad);
+            pData += n_plant * quad;
+            memcpy(pData, s_plant_stage + (PLANT_MAX_QUADS - n_water) * QUAD_FLOATS,
+                n_water * quad);
+            c->vb->Unlock();
+            c->n_opaque = n_opaque * 4;
+            c->n_cutout = n_cutout * 4;
+            c->n_plant = n_plant * 4;
+            c->n_water = n_water * 4;
+        }
+    }
+    return 1;
+}
+
 /* =========================================================================
-   Chunk initialisation
+   Chunk creation
 ========================================================================= */
 
-static void Chunk_Init(Chunk* chunk, int p, int q)
+static void WorldCallback(int x, int y, int z, int w, void* arg)
 {
-    int dx = p * CHUNK_SIZE;
-    int dz = q * CHUNK_SIZE;
+    grid_set((BlockGrid*)arg, x, y, z, w);
+}
 
-    memset(chunk, 0, sizeof(Chunk));
-    chunk->p = p;
-    chunk->q = q;
-    chunk->active = 1;
-    chunk->dirty = 1;
+/* Apply v1.1 edits, if any are left, to a chunk that just became ready    */
+static void Chunk_Migrate(Chunk* c)
+{
+    if (!db_has_blocks() || !Chunk_Unpack(c)) return;
+    if (db_take_blocks(&c->grid, c->p, c->q)) c->modified = c->edited = 1;
+    c->top = c->grid.top;
+}
 
-    map_alloc(&chunk->map, dx, 0, dz, CHUNK_MAP_MASK);
-    map_alloc(&chunk->lights, dx, 0, dz, CHUNK_LIGHT_MASK);
+/* Claim the slot for (p,q).  Starts a disk read if the player has edited
+   the chunk; otherwise Chunk_Generate() fills it.  Returns NULL if there is
+   no memory.                                                              */
+static Chunk* Chunk_Begin(int p, int q)
+{
+    Chunk* c = CHUNK_SLOT(p, q);
 
-    /* Load from cache if available, otherwise generate and store          */
-    if (!ChunkCache_Load(p, q, &chunk->map))
+    if (c->active) Chunk_Free(c);
+    c->p = p;
+    c->q = q;
+    c->read = ChunkCache_BeginRead(p, q);
+    if (!c->read && !grid_alloc(&c->grid, p * CHUNK_SIZE, q * CHUNK_SIZE))
+        return NULL;
+    c->active = 1;
+    c->dirty = 1;
+    return c;
+}
+
+/* Check on a disk read.  Returns 1 if it finished.                        */
+static int Chunk_PollRead(Chunk* c)
+{
+    int r = ChunkCache_PollRead(c->read, &c->packed, &c->packed_size, &c->top);
+    if (r == 0) return 0;
+    c->read = NULL;
+    if (r > 0)
     {
-        create_world(p, q, WorldCallback, &chunk->map);
-        ChunkCache_Store(p, q, &chunk->map);
+        c->gen_x = CHUNK_SIZE;
+        c->edited = 1;      /* only edited chunks are on disk               */
+        Chunk_Migrate(c);
     }
-
-    if (get_db_enabled())
+    else if (!grid_alloc(&c->grid, c->p * CHUNK_SIZE, c->q * CHUNK_SIZE))
     {
-        db_load_blocks(&chunk->map, p, q);
-        db_load_lights(&chunk->lights, p, q);
+        c->active = 0;      /* no memory: start over in a later frame      */
     }
+    return 1;
+}
+
+static void Chunk_Generate(Chunk* c, int columns)
+{
+    int end = c->gen_x + columns;
+    if (end > CHUNK_SIZE) end = CHUNK_SIZE;
+    /* Edits from v1.1 belong on the terrain that they were made on         */
+    world_generation(db_chunk_has_blocks(c->p, c->q) ?
+        WORLD_GEN_FIRST : s_generation);
+    create_world_columns(c->p, c->q, c->gen_x, end, s_survival_world,
+        WorldCallback, &c->grid);
+    c->gen_x = end;
+    c->top = c->grid.top;
+    if (CHUNK_READY(c)) Chunk_Migrate(c);
 }
 
 /* =========================================================================
    Frustum culling -- positive vertex AABB test
 ========================================================================= */
 
-static int ChunkVisible(float planes[6][4], int p, int q)
+static int ChunkVisible(float planes[6][4], const Chunk* c)
 {
-    float x0 = (float)(p * CHUNK_SIZE);
-    float z0 = (float)(q * CHUNK_SIZE);
+    /* Blocks are centred on integer coordinates                           */
+    float x0 = (float)(c->p * CHUNK_SIZE) - 0.5f;
+    float z0 = (float)(c->q * CHUNK_SIZE) - 0.5f;
     float x1 = x0 + (float)CHUNK_SIZE;
     float z1 = z0 + (float)CHUNK_SIZE;
-    float y0 = (float)WORLD_Y_MIN;
-    float y1 = (float)WORLD_Y_MAX;
+    float y0 = (float)WORLD_Y_MIN - 0.5f;
+    float y1 = (float)c->top - 0.5f;
     int i;
 
     for (i = 0; i < 6; i++)
     {
         float* pl = planes[i];
-        float  px2 = pl[0] >= 0.0f ? x1 : x0;
-        float  py2 = pl[1] >= 0.0f ? y1 : y0;
-        float  pz2 = pl[2] >= 0.0f ? z1 : z0;
-        if (pl[0] * px2 + pl[1] * py2 + pl[2] * pz2 + pl[3] < 0.0f)
+        float  px = pl[0] >= 0.0f ? x1 : x0;
+        float  py = pl[1] >= 0.0f ? y1 : y0;
+        float  pz = pl[2] >= 0.0f ? z1 : z0;
+        if (pl[0] * px + pl[1] * py + pl[2] * pz + pl[3] < 0.0f)
             return 0;
     }
     return 1;
@@ -497,144 +871,221 @@ static void SwizzleTexture(const void* src, UINT depth,
 }
 
 /* =========================================================================
-   PNG texture loader
-   Uses lodepng for PNG decode (LODEPNG_NO_COMPILE_DISK -- memory only).
-   Craft-specific additions:
-     - Manual vertical flip (lodepng top-down -> Craft bottom-up)
-     - PNG alpha is preserved
-     - magenta (R>200,G<30,B>200) is converted to fully transparent black
-       before upload.  This prevents magenta fringe/blocks even if a bad
-       render state later samples the colour channel.
+   Block atlas
+   texture.png is 256x256 with 16x16 tiles and no gaps.  The loader rebuilds
+   it as a 512x512 texture with an 8 px clamped gutter around each tile and
+   3 extra mip levels.  See cube.h for the layout.
 ========================================================================= */
 
-static HRESULT LoadPNGTexture(const char* pszPath, IDirect3DTexture8** ppTex,
-    int isMagenta)
+static unsigned char* ReadWholeFile(const char* path, DWORD* size)
 {
-    HANDLE             hFile = INVALID_HANDLE_VALUE;
-    DWORD              dwSize, dwRead;
-    unsigned char* pFile = NULL;
-    unsigned char* pRGBA = NULL;
-    unsigned char* pTemp = NULL;
-    int                iw = 0, ih = 0;
-    unsigned int       y, x;
-    IDirect3DTexture8* pTex = NULL;
-    D3DSURFACE_DESC    desc;
-    D3DLOCKED_RECT     lr;
-    HRESULT            hr;
+    HANDLE         hf;
+    DWORD          n, got = 0;
+    unsigned char* p;
 
-    if (!ppTex) return E_POINTER;
-    *ppTex = NULL;
-
-    hFile = CreateFileA(pszPath, GENERIC_READ, FILE_SHARE_READ,
+    hf = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ,
         NULL, OPEN_EXISTING, 0, NULL);
-    if (hFile == INVALID_HANDLE_VALUE) return E_FAIL;
-
-    dwSize = GetFileSize(hFile, NULL);
-    if (dwSize == 0 || dwSize == 0xFFFFFFFF)
+    if (hf == INVALID_HANDLE_VALUE) return NULL;
+    n = GetFileSize(hf, NULL);
+    p = (n && n != 0xFFFFFFFF) ? (unsigned char*)malloc(n) : NULL;
+    if (p && (!ReadFile(hf, p, n, &got, NULL) || got != n))
     {
-        CloseHandle(hFile);
-        return E_FAIL;
+        free(p);
+        p = NULL;
     }
+    CloseHandle(hf);
+    *size = n;
+    return p;
+}
 
-    pFile = (unsigned char*)malloc(dwSize);
-    if (!pFile)
+/* Give transparent pixels the colour of their opaque neighbours, so that
+   filtering does not draw dark outlines around leaves and plants.         */
+static void DilateTile(unsigned char t[16][16][4])
+{
+    unsigned char solid[16][16];
+    int pass, x, y, i;
+
+    for (y = 0; y < 16; y++)
+        for (x = 0; x < 16; x++)
+            solid[y][x] = t[y][x][3] >= 128;
+
+    for (pass = 0; pass < 16; pass++)
     {
-        CloseHandle(hFile);
-        return E_OUTOFMEMORY;
-    }
-
-    if (!ReadFile(hFile, pFile, dwSize, &dwRead, NULL))
-    {
-        CloseHandle(hFile);
-        free(pFile);
-        return E_FAIL;
-    }
-    CloseHandle(hFile);
-
-    if (dwRead != dwSize)
-    {
-        free(pFile);
-        return E_FAIL;
-    }
-
-    {
-        unsigned uw = 0, uh = 0;
-        unsigned error = lodepng_decode32(&pRGBA, &uw, &uh, pFile, (size_t)dwRead);
-        free(pFile);
-        pFile = NULL;
-        if (error || !pRGBA) return E_FAIL;
-        iw = (int)uw;
-        ih = (int)uh;
-    }
-
-    hr = D3DXCreateTexture(g_pd3dDevice, (UINT)iw, (UINT)ih, 1, 0,
-        D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &pTex);
-    if (FAILED(hr))
-    {
-        free(pRGBA);
-        return hr;
-    }
-
-    pTex->GetLevelDesc(0, &desc);
-
-    pTemp = (unsigned char*)malloc(desc.Size);
-    if (!pTemp)
-    {
-        pTex->Release();
-        free(pRGBA);
-        return E_OUTOFMEMORY;
-    }
-    memset(pTemp, 0, desc.Size);
-
-    /* Build a padded, linear A8R8G8B8 source buffer.
-       lodepng gives RGBA top-down.  The Craft UV layout expects bottom-up,
-       so source rows are copied in reverse order.  A8R8G8B8 is stored as
-       B,G,R,A bytes in little-endian memory. */
-    for (y = 0; y < (unsigned int)ih; y++)
-    {
-        unsigned int src_y = (unsigned int)(ih - 1) - y;
-        unsigned char* dst = pTemp + y * desc.Width * 4u;
-        unsigned char* src = pRGBA + src_y * (unsigned int)iw * 4u;
-
-        for (x = 0; x < (unsigned int)iw; x++)
+        unsigned char next[16][16];
+        int changed = 0;
+        memcpy(next, solid, sizeof(next));
+        for (y = 0; y < 16; y++)
         {
-            unsigned char r = src[x * 4u + 0u];
-            unsigned char g = src[x * 4u + 1u];
-            unsigned char b = src[x * 4u + 2u];
-            unsigned char a = src[x * 4u + 3u];
-
-            if (isMagenta && r > 200 && g < 30 && b > 200)
+            for (x = 0; x < 16; x++)
             {
-                r = 0;
-                g = 0;
-                b = 0;
-                a = 0;
+                static const int ox[4] = { -1, 1, 0, 0 };
+                static const int oy[4] = { 0, 0, -1, 1 };
+                int sum[3] = { 0, 0, 0 }, n = 0;
+                if (solid[y][x]) continue;
+                for (i = 0; i < 4; i++)
+                {
+                    int nx = x + ox[i], ny = y + oy[i];
+                    if (nx < 0 || ny < 0 || nx > 15 || ny > 15) continue;
+                    if (!solid[ny][nx]) continue;
+                    sum[0] += t[ny][nx][0];
+                    sum[1] += t[ny][nx][1];
+                    sum[2] += t[ny][nx][2];
+                    n++;
+                }
+                if (!n) continue;
+                for (i = 0; i < 3; i++) t[y][x][i] = (unsigned char)(sum[i] / n);
+                next[y][x] = 1;
+                changed = 1;
             }
+        }
+        memcpy(solid, next, sizeof(solid));
+        if (!changed) break;
+    }
+}
 
-            dst[x * 4u + 0u] = b;
-            dst[x * 4u + 1u] = g;
-            dst[x * 4u + 2u] = r;
-            dst[x * 4u + 3u] = a;
+/* Halve a tile in place.  Alpha is thresholded per level at the value that
+   keeps the same share of opaque pixels, so leaves do not thin out.       */
+static void HalveTile(unsigned char t[16][16][4], int size, int opaque_256)
+{
+    int half = size / 2;
+    int hist[256];
+    int x, y, i, want, count, cut;
+
+    for (y = 0; y < half; y++)
+        for (x = 0; x < half; x++)
+            for (i = 0; i < 4; i++)
+                t[y][x][i] = (unsigned char)((
+                    t[y * 2][x * 2][i] + t[y * 2][x * 2 + 1][i] +
+                    t[y * 2 + 1][x * 2][i] + t[y * 2 + 1][x * 2 + 1][i] + 2) / 4);
+
+    memset(hist, 0, sizeof(hist));
+    for (y = 0; y < half; y++)
+        for (x = 0; x < half; x++)
+            hist[t[y][x][3]]++;
+    want = (opaque_256 * half * half + 128) / 256;
+    count = 0;
+    for (cut = 255; cut > 0; cut--)
+    {
+        count += hist[cut];
+        if (count >= want) break;
+    }
+    if (want == 0) cut = 256;
+    if (cut < 1) cut = 1;
+    for (y = 0; y < half; y++)
+        for (x = 0; x < half; x++)
+            t[y][x][3] = (t[y][x][3] >= cut) ? 255 : 0;
+}
+
+static HRESULT LoadAtlas(const char* path, IDirect3DTexture8** ppTex)
+{
+    IDirect3DTexture8* pTex = NULL;
+    unsigned char* file, * rgba = NULL;
+    unsigned char* level[ATLAS_LEVELS];
+    unsigned char  t[16][16][4];
+    DWORD          size = 0;
+    unsigned       w = 0, h = 0, err;
+    int            tile, x, y, k, i;
+    HRESULT        hr = E_FAIL;
+
+    *ppTex = NULL;
+    file = ReadWholeFile(path, &size);
+    if (file)
+    {
+        err = lodepng_decode32(&rgba, &w, &h, file, (size_t)size);
+        free(file);
+        /* The first pixel of tile 255 names the version of the tiles       */
+        if (err || !rgba || w != 256 || h != 256 || rgba[240 * 4] != 88 ||
+            rgba[240 * 4 + 1] != 66 || rgba[240 * 4 + 2] < ATLAS_VERSION)
+        {
+            if (rgba) free(rgba);
+            rgba = NULL;
+        }
+    }
+    if (!rgba)
+    {
+        /* Missing or from an older build: use the copy in the XBE          */
+        Trace("texture.png is missing or too old, using the built-in tiles");
+        if (lodepng_decode32(&rgba, &w, &h, ATLAS_PNG, sizeof(ATLAS_PNG)) || !rgba)
+            return E_FAIL;
+    }
+
+    memset(level, 0, sizeof(level));
+    memset(g_tile_mask, 0, sizeof(g_tile_mask));
+    for (k = 0; k < ATLAS_LEVELS; k++)
+    {
+        int n = ATLAS_SIZE >> k;
+        level[k] = (unsigned char*)calloc((size_t)(n * n), 4);
+        if (!level[k]) goto done;
+    }
+
+    for (tile = 0; tile < 256; tile++)
+    {
+        int opaque = 0;
+        int tx = (tile & 15) * 16, ty = (tile >> 4) * 16;
+
+        /* The PNG is top-down, and tile rows count from the bottom.
+           Magenta marks transparent pixels.  Store B,G,R,A.               */
+        for (y = 0; y < 16; y++)
+        {
+            for (x = 0; x < 16; x++)
+            {
+                const unsigned char* s =
+                    rgba + ((255 - (ty + y)) * 256 + tx + x) * 4;
+                int clear = s[3] < 128 || (s[0] > 200 && s[1] < 30 && s[2] > 200);
+                t[y][x][0] = clear ? 0 : s[2];
+                t[y][x][1] = clear ? 0 : s[1];
+                t[y][x][2] = clear ? 0 : s[0];
+                t[y][x][3] = clear ? 0 : 255;
+                opaque += !clear;
+                if (!clear) g_tile_mask[tile][y] |= (unsigned short)(1 << x);
+            }
+        }
+        if (!opaque) continue;
+        if (opaque < 256) DilateTile(t);
+
+        for (k = 0; k < ATLAS_LEVELS; k++)
+        {
+            int ts = ATLAS_TILE >> k, cell = ATLAS_CELL >> k;
+            int gut = ATLAS_GUTTER >> k, stride = ATLAS_SIZE >> k;
+            unsigned char* dst = level[k] +
+                ((tile >> 4) * cell * stride + (tile & 15) * cell) * 4;
+            for (y = 0; y < cell; y++)
+            {
+                int sy = y - gut;
+                if (sy < 0) sy = 0;
+                if (sy > ts - 1) sy = ts - 1;
+                for (x = 0; x < cell; x++)
+                {
+                    int sx = x - gut;
+                    if (sx < 0) sx = 0;
+                    if (sx > ts - 1) sx = ts - 1;
+                    for (i = 0; i < 4; i++)
+                        dst[(y * stride + x) * 4 + i] = t[sy][sx][i];
+                }
+            }
+            if (k + 1 < ATLAS_LEVELS) HalveTile(t, ts, opaque);
         }
     }
 
-    free(pRGBA);
-    pRGBA = NULL;
-
-    if (FAILED(pTex->LockRect(0, &lr, NULL, 0)))
+    hr = D3DXCreateTexture(g_pd3dDevice, ATLAS_SIZE, ATLAS_SIZE,
+        ATLAS_LEVELS, 0, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &pTex);
+    if (FAILED(hr)) goto done;
+    for (k = 0; k < ATLAS_LEVELS; k++)
     {
-        free(pTemp);
-        pTex->Release();
-        return E_FAIL;
+        D3DLOCKED_RECT lr;
+        UINT n = (UINT)(ATLAS_SIZE >> k);
+        hr = pTex->LockRect((UINT)k, &lr, NULL, 0);
+        if (FAILED(hr)) { pTex->Release(); pTex = NULL; goto done; }
+        SwizzleTexture(level[k], 4, n, n, lr.pBits);
+        pTex->UnlockRect((UINT)k);
     }
-
-    SwizzleTexture(pTemp, 4, desc.Width, desc.Height, lr.pBits);
-
-    pTex->UnlockRect(0);
-    free(pTemp);
-
     *ppTex = pTex;
-    return S_OK;
+
+done:
+    for (k = 0; k < ATLAS_LEVELS; k++)
+        if (level[k]) free(level[k]);
+    free(rgba);
+    return hr;
 }
 
 /* =========================================================================
@@ -645,316 +1096,614 @@ HRESULT Chunks_Init(int seed)
 {
     memset(s_chunks, 0, sizeof(s_chunks));
 
-    s_solid_buf = (float*)malloc(
-        CHUNK_MAX_SOLID_VERTS * CRAFT_VERT_FLOATS * sizeof(float));
-    s_plant_buf = (float*)malloc(
-        CHUNK_MAX_PLANT_VERTS * CRAFT_VERT_FLOATS * sizeof(float));
-    s_opaque = (char*)malloc(CACHE_SIZE);
+    s_stage = (float*)malloc(STAGE_MAX_QUADS * QUAD_FLOATS * sizeof(float));
+    s_plant_stage = (float*)malloc(PLANT_MAX_QUADS * QUAD_FLOATS * sizeof(float));
 
-    if (!s_solid_buf || !s_plant_buf || !s_opaque)
+    if (!s_stage || !s_plant_stage || !Light_Init())
         return E_OUTOFMEMORY;
 
-    /* Initialise chunk cache (open or create D:\chunks.dat)               */
+    /* Open or create D:\chunks.dat                                        */
     if (!ChunkCache_Init(seed))
         return E_FAIL;
 
-    /* Load block atlas -- uses magenta for transparency */
-    if (FAILED(LoadPNGTexture("D:\\tex\\texture.png", &s_pAtlas, 1)))
-        return E_FAIL;
-
-    /* Load bitmap font -- uses magenta for transparency */
-    if (FAILED(LoadPNGTexture("D:\\tex\\font.png", &s_pFont, 1)))
-        return E_FAIL;
-
+    if (FAILED(LoadAtlas("D:\\tex\\texture.png", &s_pAtlas))) return E_FAIL;
+    if (!Voxel_Build()) Trace("no memory for the item models");
     return S_OK;
+}
+
+void Chunks_SetWorld(int seed, int survival, int generation)
+{
+    s_generation = generation;
+    world_seed(seed);
+    s_survival_world = survival;
+    SetupClasses();
+}
+
+static void FreeAll(void)
+{
+    int i;
+    for (i = 0; i < CHUNK_SLOTS; i++)
+        if (s_list[i].active) Chunk_Free(&s_list[i]);
 }
 
 void Chunks_ClearLoadedNoSave(void)
 {
-    int i;
-
     s_discarding_chunks = 1;
-    for (i = 0; i < MAX_CHUNKS; i++)
-    {
-        if (s_chunks[i].active)
-            Chunk_Free(&s_chunks[i]);
-    }
+    FreeAll();
     s_discarding_chunks = 0;
+    s_world_on = 0;
 }
 
 void Chunks_Shutdown(void)
 {
-    int i;
-    for (i = 0; i < MAX_CHUNKS; i++)
-        if (s_chunks[i].active) Chunk_Free(&s_chunks[i]);
-
+    FreeAll();
     ChunkCache_Shutdown();
 
-    if (s_pAtlas) { s_pAtlas->Release();   s_pAtlas = NULL; }
-    if (s_pFont) { s_pFont->Release();    s_pFont = NULL; }
-    if (s_solid_buf) { free(s_solid_buf);     s_solid_buf = NULL; }
-    if (s_plant_buf) { free(s_plant_buf);     s_plant_buf = NULL; }
-    if (s_opaque) { free(s_opaque);        s_opaque = NULL; }
+    Voxel_Free();
+    if (s_pAtlas) { s_pAtlas->Release(); s_pAtlas = NULL; }
+    if (s_stage) { free(s_stage); s_stage = NULL; }
+    if (s_plant_stage) { free(s_plant_stage); s_plant_stage = NULL; }
+    Light_Shutdown();
 }
 
-void Chunks_SetBlock(int x, int y, int z, int w)
+int Chunks_FlushOne(void)
+{
+    int i;
+    for (i = 0; i < CHUNK_SLOTS; i++)
+    {
+        Chunk* c = &s_list[i];
+        if (!c->active || !c->modified || !CHUNK_READY(c)) continue;
+        Chunk_Store(c);
+        return !c->modified;    /* 0 on a write error, so callers stop     */
+    }
+    return 0;
+}
+
+void Chunks_FlushAll(void)
+{
+    while (Chunks_FlushOne()) {}
+}
+
+static int SetBlock(int x, int y, int z, int w, int now)
 {
     int    cp = chunked(x);
     int    cq = chunked(z);
-    Chunk* c = Chunk_Find(cp, cq);
-    int    lx, lz;
-    Chunk* nb;
+    Chunk* c = Chunk_FindBlocks(cp, cq);
+    int    p, q;
 
-    if (!c) return;
+    if (!c || !grid_set(&c->grid, x, y, z, w)) return 0;
+    c->modified = c->edited = 1;
+    c->top = c->grid.top;
 
-    map_set(&c->map, x, y, z, w);
-    c->dirty = 1;
-
-    /* Mark border neighbours dirty if the block is on a chunk edge */
-    lx = x - cp * CHUNK_SIZE;
-    lz = z - cq * CHUNK_SIZE;
-
-    if (lx == 0) { nb = Chunk_Find(cp - 1, cq); if (nb) nb->dirty = 1; }
-    if (lx == CHUNK_SIZE - 1) { nb = Chunk_Find(cp + 1, cq); if (nb) nb->dirty = 1; }
-    if (lz == 0) { nb = Chunk_Find(cp, cq - 1); if (nb) nb->dirty = 1; }
-    if (lz == CHUNK_SIZE - 1) { nb = Chunk_Find(cp, cq + 1); if (nb) nb->dirty = 1; }
-
-    if (get_db_enabled())
-        db_insert_block(cp, cq, x, y, z, w);
-}
-
-/* Called once during the loading screen to create ALL chunks in the
-   initial radius synchronously.  No per-frame cap -- we pay the cost
-   up front so Chunks_HighestBlock has valid data for spawn placement. */
-void Chunks_CreateAll(float px, float pz, int create_r,
-    void (*progress_cb)(int done, int total))
-{
-    int pp = floordiv((int)px, CHUNK_SIZE);
-    int pq = floordiv((int)pz, CHUNK_SIZE);
-    int dp, dq;
-    Chunk* free_slot;
-    int total = (2 * create_r + 1) * (2 * create_r + 1);
-    int done = 0;
-
-    for (dp = -create_r; dp <= create_r; dp++)
-    {
-        for (dq = -create_r; dq <= create_r; dq++)
+    /* Light can change up to 15 blocks away.  Chunks that touch the block
+       are rebuilt in this frame, and the rest by the streamer.            */
+    for (p = chunked(x - LIGHT_PAD); p <= chunked(x + LIGHT_PAD); p++)
+        for (q = chunked(z - LIGHT_PAD); q <= chunked(z + LIGHT_PAD); q++)
         {
-            int cp = pp + dp;
-            int cq = pq + dq;
-            done++;
-            if (Chunk_Find(cp, cq)) { if (progress_cb) progress_cb(done, total); continue; }
-            free_slot = Chunk_FindFree();
-            if (!free_slot) { free_slot = Chunk_FindFurthest(pp, pq); if (free_slot) Chunk_Free(free_slot); }
-            if (!free_slot) continue;
-            Chunk_Init(free_slot, cp, cq);
-            if (progress_cb) progress_cb(done, total);
+            Chunk* n = Chunk_FindReady(p, q);
+            if (!n) continue;
+            n->dirty = 1;
+            if (now && p >= chunked(x - 1) && p <= chunked(x + 1) &&
+                q >= chunked(z - 1) && q <= chunked(z + 1)) n->urgent = 1;
         }
-    }
+    return 1;
 }
 
-void Chunks_Update(float px, float py, float pz,
-    int create_r, int render_r, int delete_r)
+int Chunks_SetBlock(int x, int y, int z, int w)
 {
-    int pp = floordiv((int)px, CHUNK_SIZE);
-    int pq = floordiv((int)pz, CHUNK_SIZE);
-    int dp, dq, i;
-    Chunk* free_slot, * c;
-
-    (void)py;
-    (void)render_r;
-
-    /* Evict chunks beyond delete radius */
-    for (i = 0; i < MAX_CHUNKS; i++)
-    {
-        c = &s_chunks[i];
-        if (!c->active) continue;
-        if (chunk_dist(c->p, c->q, pp, pq) > delete_r)
-            Chunk_Free(c);
-    }
-
-    /* Create ONE missing chunk per frame within create radius.
-       Creating all at once would call create_world() 81 times in a
-       single frame (radius 4 = 9x9 grid). One per frame spreads the
-       cost and keeps the main thread responsive.                          */
-    for (dp = -create_r; dp <= create_r; dp++)
-    {
-        for (dq = -create_r; dq <= create_r; dq++)
-        {
-            int cp = pp + dp;
-            int cq = pq + dq;
-
-            if (Chunk_Find(cp, cq)) continue;
-
-            free_slot = Chunk_FindFree();
-            if (!free_slot)
-            {
-                free_slot = Chunk_FindFurthest(pp, pq);
-                if (free_slot) Chunk_Free(free_slot);
-            }
-            if (!free_slot) goto chunks_done;
-
-            Chunk_Init(free_slot, cp, cq);
-            goto chunks_done;   /* one creation per frame */
-        }
-    }
-chunks_done:;
-
-    /* Rebuild one dirty chunk within render radius per frame */
-    for (i = 0; i < MAX_CHUNKS; i++)
-    {
-        c = &s_chunks[i];
-        if (!c->active || !c->dirty) continue;
-        if (chunk_dist(c->p, c->q, pp, pq) > render_r) continue;
-        Chunk_Rebuild(c);
-        c->dirty = 0;
-        break;   /* one rebuild per frame -- avoids frame stalls */
-    }
+    return SetBlock(x, y, z, w, 1);
 }
 
-void Chunks_RebuildAllProgress(void (*progress_cb)(int done, int total))
+int Chunks_SetBlockLater(int x, int y, int z, int w)
+{
+    return SetBlock(x, y, z, w, 0);
+}
+
+int Chunks_IsEdited(int x, int z)
+{
+    const Chunk* c = Chunk_FindReady(chunked(x), chunked(z));
+    return c && c->edited;
+}
+
+/* Light at a block: sun and torch, 0 to 15 each.  Open sky if the chunk has
+   no stored light.                                                        */
+void Chunks_Light(int x, int y, int z, int* sun, int* torch)
+{
+    Chunk* c = Chunk_FindReady(chunked(x), chunked(z));
+    int    l = LIGHT_SKY;
+    if (c && c->light && y >= 0 && y < c->light_rows)
+        l = c->light[y * GRID_LAYER + (x - c->p * CHUNK_SIZE) * CHUNK_SIZE +
+            (z - c->q * CHUNK_SIZE)];
+    if (l == LIGHT_SOLID) l = 0;
+    *sun = l >> 4;
+    *torch = l & 15;
+}
+
+static void EvictFar(int pp, int pq, int radius)
 {
     int i;
-    int total = 0;
-    int done = 0;
+    for (i = 0; i < CHUNK_SLOTS; i++)
+        if (s_list[i].active &&
+            chunk_dist(s_list[i].p, s_list[i].q, pp, pq) > radius)
+            Chunk_Free(&s_list[i]);
+}
 
-    for (i = 0; i < MAX_CHUNKS; i++)
-    {
-        if (s_chunks[i].active && s_chunks[i].dirty)
-            total++;
-    }
+#define STEP_IDLE   0       /* nothing to do                                */
+#define STEP_WORKED 1
+#define STEP_DISK   2       /* only waiting for the loader                  */
 
-    if (total <= 0)
-    {
-        if (progress_cb) progress_cb(1, 1);
-        return;
-    }
+/* Do one unit of streaming work: the nearest chunk that needs blocks or a
+   mesh.                                                                   */
+static int StreamStep(int pp, int pq, int render_r)
+{
+    Chunk* best = NULL;
+    int best_d = 0x7fffffff, best_p = 0, best_q = 0, best_mesh = 0;
+    int create_r = render_r + 1, waiting = 0;
+    int dp, dq;
 
-    for (i = 0; i < MAX_CHUNKS; i++)
+    for (dp = -create_r; dp <= create_r; dp++)
     {
-        if (s_chunks[i].active && s_chunks[i].dirty)
+        for (dq = -create_r; dq <= create_r; dq++)
         {
-            Chunk_Rebuild(&s_chunks[i]);
-            s_chunks[i].dirty = 0;
-            done++;
-            if (progress_cb) progress_cb(done, total);
+            int d = dp * dp + dq * dq;
+            int p = pp + dp, q = pq + dq;
+            int mesh = 0;
+            Chunk* c = Chunk_Find(p, q);
+            if (c && c->read)
+            {
+                if (Chunk_PollRead(c)) return STEP_WORKED;
+                waiting = 1;
+                continue;
+            }
+            if (d >= best_d) continue;
+            if (c && CHUNK_READY(c))
+            {
+                if (!c->dirty || ABS(dp) > render_r || ABS(dq) > render_r) continue;
+                if (!NeighboursReady(p, q)) continue;
+                mesh = 1;
+            }
+            best = c; best_d = d; best_p = p; best_q = q; best_mesh = mesh;
         }
     }
+    if (best_d == 0x7fffffff) return waiting ? STEP_DISK : STEP_IDLE;
+    if (best_mesh) return Chunk_Rebuild(best) ? STEP_WORKED : STEP_IDLE;
+    if (!best) return Chunk_Begin(best_p, best_q) ? STEP_WORKED : STEP_IDLE;
+    Chunk_Generate(best, GEN_COLUMNS_PER_STEP);
+    return STEP_WORKED;
+}
+
+/* 1 if (p,q) is next to a chunk that is still to be meshed, or is one, and so
+   has to stay unpacked                                                    */
+static int WaitingForMesh(int p, int q, int pp, int pq, int render_r)
+{
+    int dp, dq;
+    for (dp = -1; dp <= 1; dp++)
+        for (dq = -1; dq <= 1; dq++)
+        {
+            Chunk* c;
+            if (chunk_dist(p + dp, q + dq, pp, pq) > render_r) continue;
+            c = Chunk_Find(p + dp, q + dq);
+            if (!c || c->dirty) return 1;
+        }
+    return 0;
+}
+
+/* Pack the farthest chunk that nobody needs unpacked.  Returns 0 if there is
+   none.                                                                   */
+static int PackOne(int pp, int pq, int render_r)
+{
+    Chunk* best = NULL;
+    int i, best_d = KEEP_RADIUS;
+
+    for (i = 0; i < CHUNK_SLOTS; i++)
+    {
+        Chunk* c = &s_list[i];
+        int d;
+        if (!c->active || !c->grid.data || !CHUNK_READY(c)) continue;
+        d = chunk_dist(c->p, c->q, pp, pq);
+        if (d <= best_d) continue;
+        if (WaitingForMesh(c->p, c->q, pp, pq, render_r)) continue;
+        best = c;
+        best_d = d;
+    }
+    return best ? Chunk_Pack(best) : 0;
+}
+
+/* Bake light for a chunk that came close without being meshed again, and
+   drop the light of chunks that moved away                                */
+static int LightOne(int pp, int pq)
+{
+    int i, d;
+    for (i = 0; i < CHUNK_SLOTS; i++)
+    {
+        Chunk* c = &s_list[i];
+        if (!c->active || !CHUNK_READY(c)) continue;
+        d = chunk_dist(c->p, c->q, pp, pq);
+        if (d > LIGHT_RADIUS + 1 && c->light)
+        {
+            free(c->light);
+            c->light = NULL;
+        }
+        if (d <= LIGHT_RADIUS && !c->light && !c->dirty && NeighboursReady(c->p, c->q))
+        {
+            unsigned char* region;
+            int solid, rows = FillRegion(c, &region, &solid);
+            if (!rows) return 0;
+            KeepLight(c, Light_Bake(rows, solid), rows);
+            return c->light != NULL;
+        }
+    }
+    return 0;
+}
+
+static int WorkStep(int pp, int pq, int render_r)
+{
+    int r;
+    if (grid_live() > UNPACKED_SOFT && PackOne(pp, pq, render_r))
+        return STEP_WORKED;
+    r = StreamStep(pp, pq, render_r);
+    if (r != STEP_WORKED && LightOne(pp, pq)) r = STEP_WORKED;
+    if (r != STEP_WORKED && PackOne(pp, pq, render_r)) r = STEP_WORKED;
+    return r;
+}
+
+/* Run the streamer until everything around the player is done.  Calls
+   progress_cb a few times per second, because each call waits for a vsync. */
+static void StreamAll(void (*progress_cb)(int done, int total))
+{
+    int   total = (2 * s_render_r + 1) * (2 * s_render_r + 1);
+    int   dp, dq, step, done;
+    DWORD last = GetTickCount();
+
+    while ((step = WorkStep(s_pp, s_pq, s_render_r)) != STEP_IDLE)
+    {
+        if (step == STEP_DISK) Sleep(1);
+        if (!progress_cb || GetTickCount() - last < 100) continue;
+        done = 0;
+        for (dp = -s_render_r; dp <= s_render_r; dp++)
+            for (dq = -s_render_r; dq <= s_render_r; dq++)
+            {
+                Chunk* c = Chunk_Find(s_pp + dp, s_pq + dq);
+                if (c && !c->dirty) done++;
+            }
+        progress_cb(done, total);
+        last = GetTickCount();
+    }
+    if (progress_cb) progress_cb(1, 1);
+}
+
+static void SetCentre(float px, float pz, int render_r)
+{
+    s_pp = chunked(FastRound(px));
+    s_pq = chunked(FastRound(pz));
+    s_render_r = render_r;
+    s_world_on = 1;
+    EvictFar(s_pp, s_pq, render_r + 2);
+}
+
+void Chunks_LoadAround(float px, float pz, int render_r,
+    void (*progress_cb)(int done, int total))
+{
+    SetCentre(px, pz, render_r);
+    StreamAll(progress_cb);
+}
+
+void Chunks_Update(float px, float pz, int render_r)
+{
+    LARGE_INTEGER freq, start, now;
+    float ms;
+    int   i;
+
+    SetCentre(px, pz, render_r);
+
+    /* Player edits: rebuild every affected chunk in the same frame, so no
+       gap shows between neighbours                                        */
+    for (i = 0; i < CHUNK_SLOTS; i++)
+        if (s_list[i].active && s_list[i].urgent)
+        {
+            s_list[i].urgent = 0;
+            Chunk_Rebuild(&s_list[i]);
+        }
+
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&start);
+    do
+    {
+        i = WorkStep(s_pp, s_pq, render_r);
+        QueryPerformanceCounter(&now);
+        ms = (float)(now.QuadPart - start.QuadPart) * 1000.0f /
+            (float)freq.QuadPart;
+    } while (i == STEP_WORKED && ms < STREAM_BUDGET_MS);
+    s_stats.stream_ms = ms;
 }
 
 void Chunks_RebuildAll(void)
 {
-    Chunks_RebuildAllProgress(NULL);
+    if (s_world_on) StreamAll(NULL);
 }
 
+/* Called when a visibility setting changes                                */
 void Chunks_MarkAllDirty(void)
 {
     int i;
-    for (i = 0; i < MAX_CHUNKS; i++)
-        if (s_chunks[i].active)
-            s_chunks[i].dirty = 1;
+    SetupClasses();
+    for (i = 0; i < CHUNK_SLOTS; i++)
+        if (s_list[i].active) s_list[i].dirty = 1;
 }
 
-void Chunks_Draw(float x, float y, float z,
-    float rx, float ry, float fov, int ortho, float daylight)
+/* =========================================================================
+   Drawing
+========================================================================= */
+
+/* Colour of full daylight at this time of day.  Nights are dark and a little
+   blue, which also makes torchlight look warm.                            */
+static DWORD DayColor(float daylight)
 {
-    float     matrix[16];
-    float     planes[6][4];
-    D3DMATRIX id, vp;
-    int       pp = floordiv((int)x, CHUNK_SIZE);
-    int       pq = floordiv((int)z, CHUNK_SIZE);
-    int       i;
+    float r = 0.20f + daylight * 0.80f;
+    float g = 0.23f + daylight * 0.77f;
+    float b = 0.34f + daylight * 0.66f;
+    return D3DCOLOR_XRGB((BYTE)(r * 255.0f), (BYTE)(g * 255.0f), (BYTE)(b * 255.0f));
+}
 
-    /* Build combined view-projection matrix */
-    set_matrix_3d(matrix,
-        (int)g_dwDisplayW, (int)g_dwDisplayH,
-        x, y, z, rx, ry, fov, ortho, RENDER_CHUNK_RADIUS);
-
-    /* Frustum planes for culling */
-    frustum_planes(planes, RENDER_CHUNK_RADIUS, matrix);
-
-    /* Set D3D transforms -- column-major OpenGL matrix passed directly to
-       D3D8's row-major SetTransform; the layout mismatch IS the transpose
-       needed for row-vector multiplication. World and View = identity.    */
-    memset(&id, 0, sizeof(id));
-    id._11 = id._22 = id._33 = id._44 = 1.0f;
-    g_pd3dDevice->SetTransform(D3DTS_WORLD, &id);
-    g_pd3dDevice->SetTransform(D3DTS_VIEW, &id);
-    memcpy(&vp, matrix, sizeof(vp));
-    g_pd3dDevice->SetTransform(D3DTS_PROJECTION, &vp);
-
-    /* Bind atlas and set FVF */
-    g_pd3dDevice->SetTexture(0, s_pAtlas);
-    g_pd3dDevice->SetVertexShader(CRAFT_FVF);
-
-    /* Modulate world brightness by daylight using TEXTUREFACTOR.
-       Min brightness 0.08 so the world is never completely black.        */
-    {
-        float bright = daylight * 0.92f + 0.08f;
-        BYTE  b = (BYTE)(bright * 255.f);
-        DWORD factor = D3DCOLOR_XRGB(b, b, b);
-        g_pd3dDevice->SetRenderState(D3DRS_TEXTUREFACTOR, factor);
-        g_pd3dDevice->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE);
-        g_pd3dDevice->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
-        g_pd3dDevice->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_TFACTOR);
-    }
-
-    /* Alpha test for both solid (leaves) and plant passes.
-       Keep blending off for the voxel atlas; transparent pixels are cut out
-       by alpha test, not blended. */
-    g_pd3dDevice->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
-    g_pd3dDevice->SetRenderState(D3DRS_ALPHATESTENABLE, TRUE);
-    g_pd3dDevice->SetRenderState(D3DRS_ALPHAREF, 0x7F);
-    g_pd3dDevice->SetRenderState(D3DRS_ALPHAFUNC, D3DCMP_GREATER);
-    g_pd3dDevice->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
-    g_pd3dDevice->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
-
-    /* --- Solid pass (backface cull on) ---------------------------------- */
-    for (i = 0; i < MAX_CHUNKS; i++)
-    {
-        Chunk* c = &s_chunks[i];
-        if (!c->active || !c->vb || c->dirty) continue;
-        if (chunk_dist(c->p, c->q, pp, pq) > RENDER_CHUNK_RADIUS) continue;
-        if (!ChunkVisible(planes, c->p, c->q)) continue;
-
-        g_pd3dDevice->SetStreamSource(0, c->vb, CRAFT_VERT_STRIDE);
-        g_pd3dDevice->DrawPrimitive(
-            D3DPT_TRIANGLELIST, 0, (UINT)(c->vb_verts / 3));
-    }
-
-    /* --- Plant pass (cull disabled for billboards) ---------------------- */
-    if (g_show_plants)
-    {
-        g_pd3dDevice->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
-
-        for (i = 0; i < MAX_CHUNKS; i++)
-        {
-            Chunk* c = &s_chunks[i];
-            if (!c->active || !c->pvb || c->dirty) continue;
-            if (chunk_dist(c->p, c->q, pp, pq) > RENDER_CHUNK_RADIUS) continue;
-            if (!ChunkVisible(planes, c->p, c->q)) continue;
-
-            g_pd3dDevice->SetStreamSource(0, c->pvb, CRAFT_VERT_STRIDE);
-            g_pd3dDevice->DrawPrimitive(
-                D3DPT_TRIANGLELIST, 0, (UINT)(c->pvb_verts / 3));
-        }
-
-        g_pd3dDevice->SetRenderState(D3DRS_CULLMODE, D3DCULL_CW);
-        g_pd3dDevice->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
-        g_pd3dDevice->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
-        g_pd3dDevice->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
-    } /* g_show_plants */
+/* World geometry: texture * (sunlight * time of day + torchlight).
+   Sunlight is the vertex colour and torchlight is the vertex alpha.       */
+static void SetWorldStates(float daylight)
+{
+    int i;
+    g_pd3dDevice->SetRenderState(D3DRS_TEXTUREFACTOR, DayColor(daylight));
+#if LIGHT_COMBINER
     g_pd3dDevice->SetTexture(0, NULL);
+    g_pd3dDevice->SetTexture(1, NULL);
+    g_pd3dDevice->SetTexture(2, s_pAtlas);
+
+    g_pd3dDevice->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE);
+    g_pd3dDevice->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
+    g_pd3dDevice->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_TFACTOR);
+    g_pd3dDevice->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
+    g_pd3dDevice->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_DIFFUSE);
+
+    g_pd3dDevice->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_ADD);
+    g_pd3dDevice->SetTextureStageState(1, D3DTSS_COLORARG1, D3DTA_CURRENT);
+    g_pd3dDevice->SetTextureStageState(1, D3DTSS_COLORARG2,
+        D3DTA_DIFFUSE | D3DTA_ALPHAREPLICATE);
+    g_pd3dDevice->SetTextureStageState(1, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
+    g_pd3dDevice->SetTextureStageState(1, D3DTSS_ALPHAARG1, D3DTA_CURRENT);
+
+    g_pd3dDevice->SetTextureStageState(2, D3DTSS_TEXCOORDINDEX, 0);
+    g_pd3dDevice->SetTextureStageState(2, D3DTSS_COLOROP, D3DTOP_MODULATE);
+    g_pd3dDevice->SetTextureStageState(2, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+    g_pd3dDevice->SetTextureStageState(2, D3DTSS_COLORARG2, D3DTA_CURRENT);
+    g_pd3dDevice->SetTextureStageState(2, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
+    g_pd3dDevice->SetTextureStageState(2, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
+    g_pd3dDevice->SetTextureStageState(3, D3DTSS_COLOROP, D3DTOP_DISABLE);
+    g_pd3dDevice->SetTextureStageState(3, D3DTSS_ALPHAOP, D3DTOP_DISABLE);
+#else
+    g_pd3dDevice->SetTexture(0, s_pAtlas);
     g_pd3dDevice->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE);
     g_pd3dDevice->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
     g_pd3dDevice->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_DIFFUSE);
+    g_pd3dDevice->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
+    g_pd3dDevice->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
+    g_pd3dDevice->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_MODULATE);
+    g_pd3dDevice->SetTextureStageState(1, D3DTSS_COLORARG1, D3DTA_CURRENT);
+    g_pd3dDevice->SetTextureStageState(1, D3DTSS_COLORARG2, D3DTA_TFACTOR);
+    g_pd3dDevice->SetTextureStageState(1, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
+    g_pd3dDevice->SetTextureStageState(1, D3DTSS_ALPHAARG1, D3DTA_CURRENT);
+#endif
+    for (i = 0; i < 3; i += 2)
+    {
+        g_pd3dDevice->SetTextureStageState(i, D3DTSS_MAGFILTER, ATLAS_MAGFILTER);
+        g_pd3dDevice->SetTextureStageState(i, D3DTSS_MINFILTER, D3DTEXF_LINEAR);
+        g_pd3dDevice->SetTextureStageState(i, D3DTSS_MIPFILTER, D3DTEXF_LINEAR);
+    }
+}
+
+/* Everything else in the game uses stage 0 only */
+static void ClearWorldStates(void)
+{
+    int i;
+    for (i = 1; i < 3; i++)
+    {
+        g_pd3dDevice->SetTextureStageState(i, D3DTSS_COLOROP, D3DTOP_DISABLE);
+        g_pd3dDevice->SetTextureStageState(i, D3DTSS_ALPHAOP, D3DTOP_DISABLE);
+    }
+    g_pd3dDevice->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE);
+    g_pd3dDevice->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+    g_pd3dDevice->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_DIFFUSE);
+    g_pd3dDevice->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
+    g_pd3dDevice->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
+    g_pd3dDevice->SetTexture(0, NULL);
+    g_pd3dDevice->SetTexture(2, NULL);
+}
+
+/* Light colour at a position, for objects that are not part of the world */
+DWORD Chunks_LightColor(int x, int y, int z, float daylight)
+{
+    DWORD day = DayColor(daylight);
+    int   sun, torch, c[3], i;
+    Chunks_Light(x, y, z, &sun, &torch);
+    sun = g_lightCurve[sun * 4];
+    torch = torch ? g_lightCurve[torch * 4] : LIGHT_MIN * 2;
+    for (i = 0; i < 3; i++)
+    {
+        c[i] = (int)((day >> (16 - i * 8)) & 0xFF) * sun / 255 + torch;
+        if (c[i] > 255) c[i] = 255;
+    }
+    return D3DCOLOR_XRGB(c[0], c[1], c[2]);
+}
+
+static Chunk* s_vis[CHUNK_SLOTS];       /* visible chunks, nearest first    */
+static int    s_nvis = 0;
+static float s_view_planes[6][4];
+static float s_view_eye[3];
+
+int Chunks_SphereVisible(float x, float y, float z, float r, float range)
+{
+    float dx = x - s_view_eye[0], dz = z - s_view_eye[2];
+    int   i;
+    if (dx * dx + dz * dz > range * range) return 0;
+    for (i = 0; i < 6; i++)
+    {
+        const float* p = s_view_planes[i];
+        /* The planes are not normalized                                   */
+        float len = sqrtf(p[0] * p[0] + p[1] * p[1] + p[2] * p[2]);
+        if (p[0] * x + p[1] * y + p[2] * z + p[3] < -r * len) return 0;
+    }
+    return 1;
+}
+
+void Chunks_Draw(float x, float y, float z,
+    float rx, float ry, float fov, float daylight, int render_r)
+{
+    float     view[16], proj[16], vp[16];
+    float     planes[6][4];
+    D3DMATRIX m;
+    Chunk**   vis = s_vis;
+    float     dist[CHUNK_SLOTS];
+    int       pp = chunked(FastRound(x));
+    int       pq = chunked(FastRound(z));
+    int       i, j, n = 0;
+
+    set_matrix_view(view, x, y, z, rx, ry);
+    set_matrix_proj(proj, (int)g_dwDisplayW, (int)g_dwDisplayH, fov,
+        0.1f, (float)(render_r * CHUNK_SIZE + 64));
+    mat_multiply(vp, proj, view);
+    frustum_planes(planes, vp);
+    memcpy(s_view_planes, planes, sizeof(s_view_planes));
+    s_view_eye[0] = x; s_view_eye[1] = y; s_view_eye[2] = z;
+
+    /* Keep view and projection separate, so that fog gets a real eye-space
+       distance                                                            */
+    memset(&m, 0, sizeof(m));
+    m._11 = m._22 = m._33 = m._44 = 1.0f;
+    g_pd3dDevice->SetTransform(D3DTS_WORLD, &m);
+    memcpy(&m, view, sizeof(m));
+    g_pd3dDevice->SetTransform(D3DTS_VIEW, &m);
+    memcpy(&m, proj, sizeof(m));
+    g_pd3dDevice->SetTransform(D3DTS_PROJECTION, &m);
+
+    /* Visible chunks, nearest first, so the depth test rejects hidden
+       pixels early.  Chunks waiting for a rebuild keep their old mesh.     */
+    for (i = 0; i < CHUNK_SLOTS; i++)
+    {
+        Chunk* c = &s_list[i];
+        float  cx, cz, d;
+        if (!c->active || !c->vb) continue;
+        if (chunk_dist(c->p, c->q, pp, pq) > render_r) continue;
+        if (!ChunkVisible(planes, c)) continue;
+        cx = ((float)c->p + 0.5f) * (float)CHUNK_SIZE - x;
+        cz = ((float)c->q + 0.5f) * (float)CHUNK_SIZE - z;
+        d = cx * cx + cz * cz;
+        for (j = n; j > 0 && dist[j - 1] > d; j--)
+        {
+            dist[j] = dist[j - 1];
+            vis[j] = vis[j - 1];
+        }
+        dist[j] = d;
+        vis[j] = c;
+        n++;
+    }
+
+    g_pd3dDevice->SetVertexShader(CRAFT_FVF);
+    SetWorldStates(daylight);
+
+    /* Set every state the world needs.  Menu and font code leaves culling
+       off, for example.                                                   */
+    g_pd3dDevice->SetRenderState(D3DRS_ZENABLE, TRUE);
+    g_pd3dDevice->SetRenderState(D3DRS_ZWRITEENABLE, TRUE);
+    g_pd3dDevice->SetRenderState(D3DRS_CULLMODE, D3DCULL_CW);
+    g_pd3dDevice->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+    g_pd3dDevice->SetRenderState(D3DRS_ALPHAREF, 0x7F);
+    g_pd3dDevice->SetRenderState(D3DRS_ALPHAFUNC, D3DCMP_GREATER);
+
+    /* --- Opaque --- */
+    g_pd3dDevice->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+    for (i = 0; i < n; i++)
+    {
+        if (!vis[i]->n_opaque) continue;
+        g_pd3dDevice->SetStreamSource(0, vis[i]->vb, CRAFT_VERT_STRIDE);
+        g_pd3dDevice->DrawPrimitive(D3DPT_QUADLIST, 0,
+            (UINT)(vis[i]->n_opaque / 4));
+    }
+
+    /* --- Glass and leaves --- */
+    g_pd3dDevice->SetRenderState(D3DRS_ALPHATESTENABLE, TRUE);
+    for (i = 0; i < n; i++)
+    {
+        if (!vis[i]->n_cutout) continue;
+        g_pd3dDevice->SetStreamSource(0, vis[i]->vb, CRAFT_VERT_STRIDE);
+        g_pd3dDevice->DrawPrimitive(D3DPT_QUADLIST, (UINT)vis[i]->n_opaque,
+            (UINT)(vis[i]->n_cutout / 4));
+    }
+
+    /* --- Plants --- */
+    g_pd3dDevice->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+    for (i = 0; i < n; i++)
+    {
+        if (!vis[i]->n_plant) continue;
+        g_pd3dDevice->SetStreamSource(0, vis[i]->vb, CRAFT_VERT_STRIDE);
+        g_pd3dDevice->DrawPrimitive(D3DPT_QUADLIST,
+            (UINT)(vis[i]->n_opaque + vis[i]->n_cutout),
+            (UINT)(vis[i]->n_plant / 4));
+    }
+    g_pd3dDevice->SetRenderState(D3DRS_CULLMODE, D3DCULL_CW);
+
+    s_nvis = n;
+    s_stats.drawn_chunks = n;
+    ClearWorldStates();
+}
+
+void Chunks_DrawWater(float daylight)
+{
+    int i, any = 0;
+
+    for (i = 0; i < s_nvis; i++) any |= s_vis[i]->n_water;
+    if (!any) return;
+
+    g_pd3dDevice->SetVertexShader(CRAFT_FVF);
+    SetWorldStates(daylight);
+    /* The alpha of the texture factor is the opacity of the water          */
+    g_pd3dDevice->SetRenderState(D3DRS_TEXTUREFACTOR,
+        (DayColor(daylight) & 0x00FFFFFF) | 0xB8000000);
+    g_pd3dDevice->SetTextureStageState(LIGHT_COMBINER ? 2 : 1,
+        D3DTSS_ALPHAARG1, D3DTA_TFACTOR);
+    g_pd3dDevice->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+    g_pd3dDevice->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+    g_pd3dDevice->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
+    g_pd3dDevice->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
+    g_pd3dDevice->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+
+    /* Farthest first */
+    for (i = s_nvis - 1; i >= 0; i--)
+    {
+        const Chunk* c = s_vis[i];
+        if (!c->n_water || !c->vb) continue;
+        g_pd3dDevice->SetStreamSource(0, c->vb, CRAFT_VERT_STRIDE);
+        g_pd3dDevice->DrawPrimitive(D3DPT_QUADLIST,
+            (UINT)(c->n_opaque + c->n_cutout + c->n_plant), (UINT)(c->n_water / 4));
+    }
+    g_pd3dDevice->SetRenderState(D3DRS_CULLMODE, D3DCULL_CW);
+    g_pd3dDevice->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+    ClearWorldStates();
 }
 
 IDirect3DTexture8* Chunks_GetAtlas(void) { return s_pAtlas; }
-IDirect3DTexture8* Chunks_GetFont(void) { return s_pFont; }
 
-void Chunks_SwizzleTexture(const void* src, unsigned int depth,
-    unsigned int width, unsigned int height, void* dest)
+const ChunkStats* Chunks_GetStats(void)
 {
-    SwizzleTexture(src, depth, width, height, dest);
+    int i;
+    s_stats.loaded = 0;
+    s_stats.quads = 0;
+    s_stats.unpacked = grid_live();
+    s_stats.packed_bytes = 0;
+    for (i = 0; i < CHUNK_SLOTS; i++)
+        if (s_list[i].active)
+        {
+            s_stats.loaded++;
+            if (s_list[i].packed) s_stats.packed_bytes += s_list[i].packed_size;
+            s_stats.quads += (s_list[i].n_opaque + s_list[i].n_cutout +
+                s_list[i].n_plant + s_list[i].n_water) / 4;
+        }
+    s_stats.dropped_quads = s_dropped_quads;
+    return &s_stats;
 }

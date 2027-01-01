@@ -4,7 +4,7 @@
 
 **An offline voxel sandbox for the original Xbox** · Darkone83 / Team Resurgent
 
-[**Download XBCraft.rar**](https://github.com/Darkone83/XBCraft/releases/download/1.8/XBCraft.rar) · [Release notes](https://github.com/Darkone83/XBCraft/releases/tag/1.8) · [Changelog](CHANGELOG.md) · [Build from source](#build-from-source)
+[**Download XBCraft.rar**](https://github.com/Darkone83/XBCraft/releases/download/1.8/XBCraft.rar) · [Release notes](https://github.com/Darkone83/XBCraft/releases/tag/1.8) · [Changelog](CHANGELOG.md) · [Roadmap](docs/ROADMAP.md) · [Build from source](#build-from-source)
 
 Pick **Creative** to fly and build with the full block palette, or start **Survival** with empty hands. Find coal before dark, light up a shelter and turn a handful of seeds into a field. Watch the rain water your crops or head into the hills where the same storm falls as snow.
 

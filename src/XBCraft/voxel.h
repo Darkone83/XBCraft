@@ -17,7 +17,8 @@
 
 /* Opaque pixels of each atlas tile, one bit per pixel.  Row 0 is the bottom,
    and bit 0 is the left edge.  The atlas loader fills this in.             */
-extern unsigned short g_tile_mask[256][16];
+extern unsigned short g_tile_mask[TILES][16];
+extern DWORD g_tile_color[TILES];      /* the average color of each tile       */
 
 int  Voxel_Build(void);             /* after the atlas is loaded            */
 void Voxel_Free(void);

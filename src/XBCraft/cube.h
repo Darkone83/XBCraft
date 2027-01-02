@@ -35,7 +35,7 @@
 /* Atlas layout in video memory.  Each 16 px tile sits in a 32 px cell with
    an 8 px clamped gutter, so bilinear filtering and mipmaps never pick up
    the neighbouring tile.                                                   */
-#define ATLAS_SIZE     512
+#define ATLAS_SIZE     512      /* across.  It is twice as high             */
 #define ATLAS_CELL      32
 #define ATLAS_GUTTER     8
 #define ATLAS_TILE      16
@@ -57,10 +57,10 @@ int  cube_tile(int w, int face);
 /* A box of any size.  lo and hi are in sixteenths of the cell, measured from
    its lower corner, and the texture is cut to match.  faces as for
    make_cube().  tile and colors hold 6 entries, one per face, in FACE_ order.
-   Returns the vertex count.                                                */
+   TILE_FLIP mirrors a tile.  Returns the vertex count.                     */
 int  make_box(float* data, int faces, float x, float y, float z,
     const unsigned char* lo, const unsigned char* hi,
-    const unsigned char* tile, const DWORD* colors);
+    const unsigned short* tile, const DWORD* colors);
 
 /* Corner signs (x,y,z as -1 or 1) of a face's vertex.  face is a bit number. */
 const signed char* cube_corner(int face, int vertex);

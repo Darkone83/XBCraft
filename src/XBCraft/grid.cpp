@@ -20,6 +20,7 @@ int grid_alloc(BlockGrid* g, int ox, int oz)
     g->oz = oz;
     g->top = 0;
     g->solid = 0;
+    g->wides = 0;
     g->rows = GRID_START_ROWS;
     if (s_nspare > 0)
     {
@@ -46,6 +47,7 @@ void grid_free(BlockGrid* g)
         s_live--;
     }
     g->data = NULL;
+    g->wides = 0;
     g->rows = 0;
     g->top = 0;
     g->solid = 0;
@@ -56,6 +58,30 @@ void grid_clear(BlockGrid* g)
     if (g->data) memset(g->data, 0, (size_t)(g->rows * GRID_LAYER));
     g->top = 0;
     g->solid = 0;
+    g->wides = 0;
+}
+
+int grid_code(BlockGrid* g, int w)
+{
+    unsigned char used[WIDE_SLOTS];
+    int i, n;
+
+    if (w < BLOCK_WIDE) return w;
+    for (i = 0; i < g->wides; i++)
+        if (g->wide[i] == w) return WIDE_CODE + i;
+    if (g->wides == WIDE_SLOTS)
+    {
+        /* Look for entries that no block uses any more                     */
+        memset(used, 0, sizeof(used));
+        n = g->top * GRID_LAYER;
+        for (i = 0; i < n; i++)
+            if (IS_WIDE_CODE(g->data[i])) used[g->data[i] - WIDE_CODE] = 1;
+        for (i = 0; i < WIDE_SLOTS && used[i]; i++) {}
+        if (i == WIDE_SLOTS) return 0;
+    }
+    else g->wides++;
+    g->wide[i] = (unsigned short)w;
+    return WIDE_CODE + i;
 }
 
 int grid_get(const BlockGrid* g, int x, int y, int z)
@@ -64,15 +90,21 @@ int grid_get(const BlockGrid* g, int x, int y, int z)
     z -= g->oz;
     if ((unsigned int)x >= CHUNK_SIZE || (unsigned int)z >= CHUNK_SIZE) return 0;
     if (y < 0 || y >= g->top) return 0;
-    return g->data[y * GRID_LAYER + x * CHUNK_SIZE + z];
+    x = g->data[y * GRID_LAYER + x * CHUNK_SIZE + z];
+    if (!IS_WIDE_CODE(x)) return x;
+    x -= WIDE_CODE;
+    return x < g->wides ? g->wide[x] : 0;
 }
 
 int grid_set(BlockGrid* g, int x, int y, int z, int w)
 {
+    int code;
     x -= g->ox;
     z -= g->oz;
     if ((unsigned int)x >= CHUNK_SIZE || (unsigned int)z >= CHUNK_SIZE) return 0;
     if (y < WORLD_Y_MIN || y >= WORLD_Y_MAX) return 0;
+    code = grid_code(g, w);
+    if (w && !code) return 0;
 
     if (y >= g->rows)
     {
@@ -87,7 +119,7 @@ int grid_set(BlockGrid* g, int x, int y, int z, int w)
         g->data = p;
         g->rows = rows;
     }
-    g->data[y * GRID_LAYER + x * CHUNK_SIZE + z] = (unsigned char)w;
+    g->data[y * GRID_LAYER + x * CHUNK_SIZE + z] = (unsigned char)code;
     if (w && y >= g->top) g->top = y + 1;
     if (w && w != CLOUD && y >= g->solid) g->solid = y + 1;
     return 1;

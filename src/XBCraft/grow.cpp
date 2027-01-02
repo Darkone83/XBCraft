@@ -12,6 +12,7 @@
 #include "grow.h"
 #include "item.h"
 #include "util.h"
+#include "world.h"
 #include "weather.h"
 
 #define RANGE            64         /* blocks around the player             */
@@ -27,6 +28,8 @@
 
 typedef struct { int x, y, z; } Spot;
 typedef struct { Spot at; float wait; } Cut;
+
+#define BAMBOO_MAX  6       /* blocks high                                 */
 
 static float s_visits = 0.0f;
 static float s_tuft_wait = 0.0f;
@@ -55,31 +58,31 @@ void Grow_Clear(void)
    Trees
 ========================================================================= */
 
-/* The same shape as the trees in world.cpp */
 int Grow_Tree(int x, int y, int z)
 {
-    int ox, oy, oz;
+    int ox, oy, oz, w, b, from = Chunks_GetBlock(x, y, z);
+    int kind = from == PINE_SAPLING ? PINE_WOOD : from == BIRCH_SAPLING ? BIRCH_WOOD : WOOD;
 
-    for (oy = 1; oy < 8; oy++)
-        if (Chunks_GetBlock(x, y + oy, z) != EMPTY) return 0;
-    for (ox = -1; ox <= 1; ox++)
-        for (oz = -1; oz <= 1; oz++)
-            for (oy = 3; oy < 8; oy++)
+    for (oy = 1; oy < TREE_ROWS; oy++)
+        for (ox = -1; ox <= 1; ox++)
+            for (oz = -1; oz <= 1; oz++)
             {
-                int w = Chunks_GetBlock(x + ox, y + oy, z + oz);
-                if (w != EMPTY && w != LEAVES) return 0;
+                if (world_tree(kind, ox, oy, oz) == EMPTY) continue;
+                w = Chunks_GetBlock(x + ox, y + oy, z + oz);
+                if (w != EMPTY && (!is_leaves(w) || (!ox && !oz))) return 0;
             }
     if (!Chunks_IsLoaded(x - 3, z - 3) || !Chunks_IsLoaded(x + 3, z + 3) ||
         !Chunks_IsLoaded(x - 3, z + 3) || !Chunks_IsLoaded(x + 3, z - 3)) return 0;
 
-    for (oy = 3; oy < 8; oy++)
+    for (oy = 0; oy < TREE_ROWS; oy++)
         for (ox = -3; ox <= 3; ox++)
             for (oz = -3; oz <= 3; oz++)
-                if (ox * ox + oz * oz + (oy - 4) * (oy - 4) < 11 &&
-                    Chunks_GetBlock(x + ox, y + oy, z + oz) == EMPTY)
-                    Chunks_SetBlockLater(x + ox, y + oy, z + oz, LEAVES);
-    for (oy = 0; oy < 7; oy++)
-        Chunks_SetBlockLater(x, y + oy, z, WOOD);
+            {
+                b = world_tree(kind, ox, oy, oz);
+                if (b == EMPTY) continue;
+                if ((ox || oz) && Chunks_GetBlock(x + ox, y + oy, z + oz) != EMPTY) continue;
+                Chunks_SetBlockLater(x + ox, y + oy, z + oz, b);
+            }
     return 1;
 }
 
@@ -105,13 +108,13 @@ void Grow_TrunkCut(int x, int y, int z)
 /* List the leaves around a cut that have no trunk left */
 static void FindLoose(const Spot* at)
 {
-    int x, y, z, i, n = 0;
+    int x, y, z, i, w, n = 0;
     int reach = TRUNK_REACH * 2;
 
     for (y = at->y - 12; y <= at->y + 13; y++)
         for (x = at->x - reach; x <= at->x + reach; x++)
             for (z = at->z - reach; z <= at->z + reach; z++)
-                if (n < MAX_TRUNKS && Chunks_GetBlock(x, y, z) == WOOD)
+                if (n < MAX_TRUNKS && is_log(Chunks_GetBlock(x, y, z)))
                 {
                     s_trunk[n].x = x; s_trunk[n].y = y; s_trunk[n].z = z;
                     n++;
@@ -121,7 +124,8 @@ static void FindLoose(const Spot* at)
             for (z = at->z - TRUNK_REACH; z <= at->z + TRUNK_REACH; z++)
             {
                 if (s_leaves >= MAX_LEAVES) return;
-                if (Chunks_GetBlock(x, y, z) != LEAVES) continue;
+                w = Chunks_GetBlock(x, y, z);
+                if (!is_leaves(w) || w == LEAVES_PLACED) continue;
                 for (i = 0; i < n; i++)
                     if (ABS(s_trunk[i].x - x) <= TRUNK_REACH &&
                         ABS(s_trunk[i].y - y) <= TRUNK_REACH &&
@@ -135,11 +139,14 @@ static void FindLoose(const Spot* at)
 static void DropLeaf(const Spot* p)
 {
     int id = 0;
-    if (Chunks_GetBlock(p->x, p->y, p->z) != LEAVES) return;
+    int w = Chunks_GetBlock(p->x, p->y, p->z);
+    if (!is_leaves(w) || w == LEAVES_PLACED) return;
     Chunks_SetBlockLater(p->x, p->y, p->z, EMPTY);
     if (g_game_mode != MODE_SURVIVAL) return;
-    if (Rnd(LEAF_SAPLING) == 0)    id = ITEM_SAPLING;
-    else if (Rnd(LEAF_APPLE) == 0) id = ITEM_APPLE;
+    if (Rnd(LEAF_SAPLING) == 0)
+        id = w == PINE_LEAVES ? ITEM_PINE_SAPLING :
+            w == BIRCH_LEAVES ? ITEM_BIRCH_SAPLING : ITEM_SAPLING;
+    else if (w == LEAVES && Rnd(LEAF_APPLE) == 0) id = ITEM_APPLE;
     else if (Rnd(LEAF_STICK) == 0) id = ITEM_STICK;
     if (id) Drop_Add(id, 1, (float)p->x, (float)p->y, (float)p->z);
 }
@@ -213,7 +220,7 @@ static void Tuft(int x, int y, int z)
             for (dz = -2; dz <= 2; dz++)
                 if (is_plant(Chunks_GetBlock(x + dx, y + dy, z + dz))) n++;
     if (n >= 4) return;
-    if (Rnd(5) == 0) w = YELLOW_FLOWER + Rnd(6);
+    if (Rnd(5) == 0) w = Rnd(4) ? YELLOW_FLOWER + Rnd(6) : TULIPS + Rnd(2);
     Chunks_SetBlockLater(x, y, z, w);
     s_tuft_wait = TUFT_SECONDS;
 }
@@ -226,12 +233,28 @@ static void Visit(int x, int z, int top, int px, int py, int pz)
     {
         w = Chunks_GetBlock(x, y, z);
         if (w == EMPTY) continue;
-        if (w >= CROP && w < CROP_RIPE)
+        if (is_crop(w))
         {
-            if (LightAt(x, y, z) >= GROW_LIGHT && (Rnd(100) < (Watered(x, y, z) ? 85 : 35)))
+            int chance = Chunks_GetBlock(x, y - 1, z) == COMPOST ? 65 : 35;
+            if (w != crop_ripe(w) && LightAt(x, y, z) >= GROW_LIGHT &&
+                (Rnd(100) < (Watered(x, y, z) ? chance + 50 : chance)))
                 Chunks_SetBlockLater(x, y, z, w + 1);
         }
-        else if (w == SAPLING)
+        else if (w == BERRY_BARE)
+        {
+            if (LightAt(x, y, z) >= GROW_LIGHT && Rnd(100) < BERRY_CHANCE)
+                Chunks_SetBlockLater(x, y, z, BERRY_BUSH);
+        }
+        else if (w == BAMBOO)
+        {
+            int n = 0;
+            while (Chunks_GetBlock(x, y + n, z) == BAMBOO) n++;
+            if (n < BAMBOO_MAX && Chunks_GetBlock(x, y + n, z) == EMPTY &&
+                LightAt(x, y + n, z) >= GROW_LIGHT && Rnd(100) < 25)
+                Chunks_SetBlockLater(x, y + n, z, BAMBOO);
+            return;
+        }
+        else if (is_sapling(w))
         {
             /* Not on top of the player */
             if (LightAt(x, y, z) >= GROW_LIGHT && Rnd(100) < 35 &&
@@ -257,7 +280,27 @@ static void Visit(int x, int z, int top, int px, int py, int pz)
                 LightAt(x, y + 1, z) >= GROW_LIGHT && Rnd(12) == 0)
                 Tuft(x, y + 1, z);
         }
+        else if (w == COMPOST)
+        {
+            /* Rich soil: a crop on it gets a second chance to grow         */
+            above = Chunks_GetBlock(x, y + 1, z);
+            if (is_crop(above) && above != crop_ripe(above) &&
+                LightAt(x, y + 1, z) >= GROW_LIGHT && Rnd(100) < 50)
+                Chunks_SetBlockLater(x, y + 1, z, above + 1);
+        }
         else if (is_obstacle(w) && !is_transparent(w) && y < top - 24) return;
+    }
+}
+
+void Grow_Around(float px, float py, float pz)
+{
+    int cx = FastRound(px), cy = FastRound(py), cz = FastRound(pz), i;
+    for (i = 0; i < 4; i++)
+    {
+        int x = cx + Rnd(11) - 5, z = cz + Rnd(11) - 5;
+        if (!Chunks_IsLoaded(x, z)) continue;
+        s_tuft_wait = 0.0f;
+        Visit(x, z, Chunks_HighestBlock(x, z) + 1, cx, cy, cz);
     }
 }
 

@@ -11,7 +11,7 @@
 
 #define START_ROWS    80
 #define QUEUE_SIZE    65536             /* power of 2                       */
-#define MAX_EMITTERS  1024
+#define MAX_EMITTERS  4096
 
 unsigned char g_lightCurve[61];
 
@@ -27,7 +27,7 @@ static int            s_emitters[MAX_EMITTERS];
 
 static int Grow(int rows)
 {
-    size_t size = (size_t)((rows + 2) * LIGHT_LAYER);
+    size_t size = (size_t)((rows + 3) * LIGHT_LAYER);   /* floor, sky, and lid */
     unsigned char* b, * l;
     if (rows <= s_rows) return 1;
     b = (unsigned char*)malloc(size);
@@ -106,7 +106,7 @@ static void FloodSun(void)
             unsigned char* p = s_light + i + s_step[k];
             if (*p == LIGHT_SOLID || (*p & 0xF0) >= next) continue;
             *p = (unsigned char)((*p & 0x0F) | next);
-            Push(i + s_step[k]);
+            if (s_pass[s_blocks[i + s_step[k]]] != PASS_DIM) Push(i + s_step[k]);
         }
     }
 }
@@ -124,7 +124,7 @@ static void FloodTorch(void)
             unsigned char* p = s_light + i + s_step[k];
             if (*p == LIGHT_SOLID || (*p & 0x0F) >= next) continue;
             *p = (unsigned char)((*p & 0xF0) | next);
-            Push(i + s_step[k]);
+            if (s_pass[s_blocks[i + s_step[k]]] != PASS_DIM) Push(i + s_step[k]);
         }
     }
 }
@@ -172,7 +172,7 @@ const unsigned char* Light_Bake(int rows, int solid)
                 int pass = s_pass[w];
                 i = g * 4 + k;
                 if (pass == PASS_NONE) l[k] = LIGHT_SOLID;
-                else l[k] = (open[i] && pass == PASS_ALL) ? LIGHT_SKY : 0;
+                else l[k] = (open[i] && pass != PASS_DIFFUSE) ? LIGHT_SKY : 0;
                 if (pass != PASS_ALL && open[i])
                 {
                     open[i] = 0;
@@ -197,6 +197,9 @@ const unsigned char* Light_Bake(int rows, int solid)
             l[x * LIGHT_SIDE + LIGHT_SIDE - 1] = LIGHT_SOLID;
         }
     }
+
+    /* A lid, or light from a lamp on the highest block leaves the buffer     */
+    memset(s_light + (rows + 2) * LIGHT_LAYER, LIGHT_SOLID, LIGHT_LAYER);
 
     /* Spread sunlight.  Only sunlit cells next to a shaded cell matter: the
        ones beside a taller column, and the one above leaves.               */

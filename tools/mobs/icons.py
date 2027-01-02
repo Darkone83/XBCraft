@@ -40,5 +40,5 @@ if __name__ == "__main__":
         t = Image.open(path).convert("RGBA")
         for i, ic in enumerate(icons):
             n = FIRST_TILE + i
-            t.paste(ic, (n % 16 * 16, 240 - n // 16 * 16))
+            t.paste(ic, (n % 16 * 16, 496 - n // 16 * 16))
         t.save(path, optimize=True)

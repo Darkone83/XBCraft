@@ -23,7 +23,7 @@ typedef struct {
 
 /* Allocate buffers, open or create D:\chunks.dat for the given seed, and
    load the block atlas.  Call once after Render_Init().                   */
-HRESULT Chunks_Init(int seed);
+HRESULT Chunks_Init(void);
 void    Chunks_Shutdown(void);
 void    Chunks_ClearLoadedNoSave(void);
 
@@ -40,6 +40,7 @@ int     Chunks_SetBlock(int x, int y, int z, int w);
 int     Chunks_SetBlockLater(int x, int y, int z, int w);
 int     Chunks_IsEdited(int x, int z);  /* differs from what was generated */
 int     Chunks_IsLoaded(int x, int z);
+int     Chunks_CavesMissing(int p, int q);  /* not built yet, for tests     */
 int     Chunks_IsHidden(int w);     /* 1 if turned off in settings         */
 
 /* Highest solid block at (x,z), ignoring clouds and plants.  Returns
@@ -52,6 +53,9 @@ void    Chunks_Update(float px, float pz, int render_r);
 /* Queue edited chunks for writing.  Chunks_FlushOne queues at most one, and
    returns 0 when there is nothing left (or the queue refused it).         */
 int     Chunks_FlushOne(void);
+/* 1 if a saved chunk could not be read since the last call.  New terrain is
+   shown there, and is never saved, so the chunk on the disk stays.        */
+int     Chunks_TakeReadError(void);
 void    Chunks_FlushAll(void);
 
 /* Draw all visible chunks within render_r of the player.                  */

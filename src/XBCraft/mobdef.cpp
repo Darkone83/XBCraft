@@ -23,7 +23,9 @@
 
 static const char* const s_path[MOB_TYPES] = {
     "D:\\mobs\\pig.mob",   "D:\\mobs\\sheep.mob",   "D:\\mobs\\chicken.mob",
-    "D:\\mobs\\ghoul.mob", "D:\\mobs\\crawler.mob", "D:\\mobs\\spitter.mob"
+    "D:\\mobs\\ghoul.mob", "D:\\mobs\\crawler.mob", "D:\\mobs\\spitter.mob",
+    "D:\\mobs\\knocker.mob", "D:\\mobs\\chimeback.mob",
+    "D:\\mobs\\mossback.mob", "D:\\mobs\\sentinel.mob"
 };
 
 typedef struct {

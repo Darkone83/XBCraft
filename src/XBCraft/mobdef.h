@@ -21,7 +21,11 @@
 #define MOB_GHOUL     3
 #define MOB_CRAWLER   4
 #define MOB_SPITTER   5
-#define MOB_TYPES     6
+#define MOB_KNOCKER   6
+#define MOB_CHIMEBACK 7
+#define MOB_MOSSBACK  8
+#define MOB_SENTINEL  9
+#define MOB_TYPES     10
 
 typedef struct {
     int              state;             /* private to mobdef.cpp           */

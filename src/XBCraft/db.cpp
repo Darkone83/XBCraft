@@ -13,6 +13,7 @@
 
 #include "db.h"
 #include "config.h"
+#include "slot.h"
 #include "stream.h"
 #include "grid.h"
 
@@ -76,16 +77,11 @@ static int chunked_local(int v)
    Save / Load
 ========================================================================= */
 
-static void SaveFile(void)
+static int SaveFile(void)
 {
-    HANDLE     hFile;
-    DWORD      dwWritten;
     SaveHeader hdr;
-
-    hFile = CreateFileA(
-        s_path, GENERIC_WRITE, 0, NULL,
-        CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (hFile == INVALID_HANDLE_VALUE) return;
+    char*      buf;
+    int        size = (int)sizeof(hdr), ok;
 
     hdr.magic[0] = SAVE_MAGIC_0;
     hdr.magic[1] = SAVE_MAGIC_1;
@@ -97,14 +93,14 @@ static void SaveFile(void)
     hdr.prx = s_prx; hdr.pry = s_pry;
     hdr.nblocks = (DWORD)s_nblocks;
 
-    WriteFile(hFile, &hdr, sizeof(hdr), &dwWritten, NULL);
-
-    if (s_nblocks > 0 && s_blocks)
-        WriteFile(hFile, s_blocks,
-            (DWORD)(s_nblocks * (int)sizeof(BlockEntry)),
-            &dwWritten, NULL);
-
-    CloseHandle(hFile);
+    if (s_nblocks > 0 && s_blocks) size += s_nblocks * (int)sizeof(BlockEntry);
+    buf = (char*)malloc((size_t)size);
+    if (!buf) return 0;
+    memcpy(buf, &hdr, sizeof(hdr));
+    if (size > (int)sizeof(hdr)) memcpy(buf + sizeof(hdr), s_blocks, (size_t)size - sizeof(hdr));
+    ok = Stream_WriteFile(s_path, buf, size);
+    free(buf);
+    return ok;
 }
 
 static void LoadFile(void)
@@ -112,16 +108,20 @@ static void LoadFile(void)
     HANDLE     hFile;
     DWORD      dwRead;
     SaveHeader hdr;
+    int        n, r;
 
+    /* Read and validate header */
+    r = Slot_ReadFile(s_path, &hdr, sizeof(hdr), &n);
+    if (r <= 0 || n < (int)sizeof(hdr)) return;
     hFile = CreateFileA(
         s_path, GENERIC_READ, FILE_SHARE_READ, NULL,
         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (hFile == INVALID_HANDLE_VALUE) return;
-
-    /* Read and validate header */
-    if (!ReadFile(hFile, &hdr, sizeof(hdr), &dwRead, NULL) ||
-        dwRead < sizeof(hdr))
+    if (hFile == INVALID_HANDLE_VALUE) { Slot_FailRead("craft.db"); return; }
+    if (!ReadFile(hFile, &hdr, sizeof(hdr), &dwRead, NULL) || dwRead != sizeof(hdr))
+    {
+        Slot_FailRead("craft.db");
         goto done;
+    }
 
     if (hdr.magic[0] != SAVE_MAGIC_0 || hdr.magic[1] != SAVE_MAGIC_1 ||
         hdr.magic[2] != SAVE_MAGIC_2 || hdr.magic[3] != SAVE_MAGIC_3)
@@ -139,8 +139,12 @@ static void LoadFile(void)
     {
         DWORD n = hdr.nblocks;
         if (n > (DWORD)MAX_BLOCK_EDITS) n = (DWORD)MAX_BLOCK_EDITS;
-        ReadFile(hFile, s_blocks,
-            n * (DWORD)sizeof(BlockEntry), &dwRead, NULL);
+        if (!ReadFile(hFile, s_blocks,
+            n * (DWORD)sizeof(BlockEntry), &dwRead, NULL))
+        {
+            dwRead = 0;
+            Slot_FailRead("craft.db");
+        }
         s_nblocks = (int)(dwRead / (DWORD)sizeof(BlockEntry));
     }
 
@@ -156,7 +160,7 @@ void db_enable(void) { s_enabled = 1; }
 void db_disable(void) { s_enabled = 0; }
 int  get_db_enabled(void) { return s_enabled; }
 
-int db_init(char* path)
+int db_init(const char* path)
 {
     int i;
     if (!s_enabled) return 0;
@@ -187,13 +191,18 @@ void db_close(void)
     s_nblocks = 0;
 }
 
+void db_abandon(void)
+{
+    s_changed = 0;
+    db_close();
+}
+
 /* Rewrites the file only when edits have moved out of it.                 */
 void db_commit(void)
 {
     if (!s_enabled || !s_changed) return;
     Stream_DrainWrites();       /* the chunks must be on disk first        */
-    SaveFile();
-    s_changed = 0;
+    if (SaveFile()) s_changed = 0;      /* or try again at the next save   */
 }
 
 /* --- Player state ------------------------------------------------------- */
@@ -207,6 +216,22 @@ int db_load_state(float* x, float* y, float* z, float* rx, float* ry)
 }
 
 /* --- Block edits -------------------------------------------------------- */
+
+void db_lift(int dy)
+{
+    int i;
+    if (!db_has_blocks()) return;
+    for (i = 0; i < s_nblocks; i++) s_blocks[i].y += dy;
+    s_changed = 1;
+}
+
+int db_chunk_at(int i, int* p, int* q)
+{
+    if (!db_has_blocks() || i < 0 || i >= s_nblocks) return 0;
+    *p = chunked_local(s_blocks[i].x);
+    *q = chunked_local(s_blocks[i].z);
+    return 1;
+}
 
 int db_has_blocks(void) { return s_enabled && s_blocks && s_nblocks > 0; }
 

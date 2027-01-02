@@ -42,6 +42,24 @@
     <ClCompile Include="water.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="ambient.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="fire.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="map.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="upgrade.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="ruins.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="sonar.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="weather.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
@@ -52,6 +70,12 @@
       <Filter>Source Files</Filter>
     </ClCompile>
     <ClCompile Include="chest.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="slot.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="smelt.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
     <ClCompile Include="sound.cpp">
@@ -157,6 +181,24 @@
     <ClInclude Include="water.h">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="ambient.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="fire.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="map.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="upgrade.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="ruins.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="sonar.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
     <ClInclude Include="weather.h">
       <Filter>Header Files</Filter>
     </ClInclude>
@@ -167,6 +209,12 @@
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="chest.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="slot.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="smelt.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="atlas_png.h">

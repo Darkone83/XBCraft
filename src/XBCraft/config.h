@@ -18,7 +18,7 @@
 #define TRACE_ON            1     /* D:\xbcraft.log, see trace.h           */
 
 /* --- world / db ---------------------------------------------------------- */
-#define DB_PATH             "D:\\craft.db"
+#define DB_PATH             Slot_Path("craft.db")   /* slot.h             */
 #define WORLD_SEED          12345     /* change for a new world            */
 #define USE_CACHE           1
 #define DAY_LENGTH          600       /* seconds per full day/night cycle    */

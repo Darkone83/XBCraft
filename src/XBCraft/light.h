@@ -35,6 +35,7 @@
 #define PASS_ALL      0         /* air, glass, plants, clouds               */
 #define PASS_DIFFUSE  1         /* leaves: light spreads, no direct sun     */
 #define PASS_NONE     2
+#define PASS_DIM      3         /* slabs and stairs: lit, but light ends there */
 
 /* Allocate buffers.  Returns 0 if there is no memory.                      */
 int  Light_Init(void);

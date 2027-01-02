@@ -39,12 +39,18 @@ static int      s_arrows = 0;
 
 void Drop_Clear(void) { memset(s_drop, 0, sizeof(s_drop)); }
 
+void Drop_Lift(float dy)
+{
+    int i;
+    for (i = 0; i < DROP_MAX; i++) s_drop[i].pos[1] += dy;
+}
+
 void Drop_Add(int id, int count, float x, float y, float z)
 {
     Drop* d = NULL;
     int   i;
 
-    if (id <= 0 || id >= ITEM_LIMIT || count <= 0) return;
+    if (!is_item(id) || count <= 0) return;
     for (i = 0; i < DROP_MAX; i++)
     {
         Drop* o = &s_drop[i];
@@ -139,7 +145,7 @@ static void DrawDrop(const Drop* d, int index, float daylight)
     float size = Voxel_IsCube(d->id) ? CUBE_SIZE : FLAT_SIZE;
     float c = cosf(turn) * size, s = sinf(turn) * size;
     float m[16];
-    DWORD light = LightAt(d->pos, daylight);
+    DWORD light = is_glowing(d->id) ? 0xFFFFFFFF : LightAt(d->pos, daylight);
 
     memset(m, 0, sizeof(m));
     m[0] = c;  m[2] = -s;
@@ -221,7 +227,7 @@ void Drop_Restore(const DropRecord* in, int count)
 {
     int i;
     for (i = 0; i < count; i++)
-        if (in[i].id > 0 && in[i].id < ITEM_LIMIT && in[i].count > 0 &&
+        if (is_item(in[i].id) && in[i].count > 0 &&
             in[i].count <= STACK_MAX)
             Drop_Add(in[i].id, in[i].count, in[i].x, in[i].y, in[i].z);
 }

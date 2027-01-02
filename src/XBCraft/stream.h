@@ -45,7 +45,15 @@ int  Stream_Wait(StreamJob* job);   /* blocks; returns 1 or -1             */
 /* Drop a queued job, or wait for a running one.  Returns 1 if it never ran. */
 int  Stream_Cancel(StreamJob* job);
 
-/* Write a whole small file in the background.  Copies data.               */
+/* Small files are never written in place.  The new contents go to name.tmp,
+   which becomes name.new when it is complete, and then takes the place of the
+   old file.  So the old file stays until the new one is ready, whatever goes
+   wrong.  Stream_FinishFile() completes a replacement that was interrupted.
+   Both return 1 on success.  Do not call them while writes are queued.     */
+int  Stream_WriteFile(const char* path, const void* data, int size);
+int  Stream_FinishFile(const char* path);
+
+/* The same in the background.  Copies data.                               */
 void Stream_SaveFile(const char* path, const void* data, int size);
 
 /* Block until every STREAM_PRI_WRITE job has finished.  Call this before

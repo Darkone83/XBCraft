@@ -11,6 +11,7 @@
 typedef struct { int id, count; float x, y, z; } DropRecord;
 
 void Drop_Clear(void);
+void Drop_Lift(float dy);
 void Drop_Add(int id, int count, float x, float y, float z);
 
 /* Player position is the feet.  Returns the id of an item that was picked up

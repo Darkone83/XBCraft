@@ -4,11 +4,12 @@
 Usage: python sfxpack.py output\\sfx.bin
 Needs: pip install numpy, and ffmpeg on the path.
 
-Each sound becomes 22050 Hz, 16-bit, mono PCM, with silence trimmed from both
+Each sound becomes 16-bit, mono PCM at 22050 Hz, or at 11025 Hz if it has almost
+no treble, with silence trimmed from both
 ends, a length limit, a short fade-out, and an even loudness.  Names must be
 in the same order as the SND_* list in src/XBCraft/sound.h.
 
-File: "XSFX", version, rate, count, then per sound: offset, bytes.
+File: "XSFX", version, rate, count, then per sound: offset, bytes, rate.
 """
 import os, struct, subprocess, sys
 import numpy as np
@@ -47,6 +48,28 @@ def shape(a, limit, level, fade=0.0):
     return (a * 32767).astype("<i2")
 
 
+def halve(s):
+    """Half the rate for sounds that lose less than 1 percent of their energy."""
+    a = s.astype(np.float32)
+    spec = np.abs(np.fft.rfft(a)) ** 2
+    if spec[int(len(spec) * 0.46):].sum() > 0.01 * spec.sum():
+        return s, RATE
+    t = np.arange(-31, 32)
+    fir = np.sinc(t * 0.46) * np.hamming(63)
+    return np.clip(np.convolve(a, fir / fir.sum(), "same")[::2], -32767, 32767).astype("<i2"), RATE // 2
+
+
+def echo(a, gap, keep):
+    """Repeats a sound a few times, softer and duller each time."""
+    n, out = int(RATE * gap), np.zeros(len(a) + int(RATE * gap * 5), np.float32)
+    g, b = 1.0, a.copy()
+    for i in range(6):
+        out[i * n:i * n + len(b)][:len(out) - i * n] += (b * g)[:len(out) - i * n]
+        g *= keep
+        b = np.convolve(b, [0.25, 0.5, 0.25], "same")
+    return out
+
+
 def main(out):
     sounds = []
     for line in open(os.path.join(HERE, "sounds.txt")):
@@ -55,17 +78,21 @@ def main(out):
             continue
         name, src, limit, level = line[:4]
         fade = float(line[4]) if len(line) > 4 else 0.0
-        s = shape(load(os.path.join(HERE, "src", src + ".mp3")), float(limit), float(level), fade)
-        sounds.append((name, s.tobytes()))
+        a = load(os.path.join(HERE, "src", src + ".mp3"))
+        if len(line) > 5:
+            a = echo(a, *[float(x) for x in line[5].split(",")])
+        s = shape(a, float(limit), float(level), fade)
+        s, rate = halve(s)
+        sounds.append((name, s.tobytes(), rate))
         if "-v" in sys.argv:
-            print("%-16s %5.2f s" % (name, len(s) / RATE))
-    at = 16 + 8 * len(sounds)
+            print("%-16s %5.2f s  %d Hz" % (name, len(s) / rate, rate))
+    at = 16 + 12 * len(sounds)
     table, data = b"", b""
-    for _, s in sounds:
-        table += struct.pack("<II", at + len(data), len(s))
+    for _, s, rate in sounds:
+        table += struct.pack("<III", at + len(data), len(s), rate)
         data += s + b"\0" * (-len(s) % 16)
     with open(out, "wb") as f:
-        f.write(struct.pack("<4sIII", b"XSFX", 1, RATE, len(sounds)) + table + data)
+        f.write(struct.pack("<4sIII", b"XSFX", 2, RATE, len(sounds)) + table + data)
     print("%d sounds, %d KB" % (len(sounds), (at + len(data)) // 1024))
 
 

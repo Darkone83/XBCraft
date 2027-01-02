@@ -26,6 +26,15 @@
         faces as quads.  Corner colours average the light of the cells around
         the corner, which gives soft shadows.
 
+    Chunks next to the player get a fine mesh.  All others get a coarse one,
+    which needs less than half of the vertex memory:
+        - no faces that sunlight never reaches, such as caves.  main.cpp hides
+          the edge in darkness
+        - no faces between two blocks of leaves
+        - every other tuft of grass
+        - one quad for up to MERGE_MAX evenly lit blocks of ground or water.
+          The texture is stretched, which does not show from 32 blocks away
+
     Each chunk has one vertex buffer with four ranges:
         opaque   alpha test off, backface culling on
         cutout   glass and leaves: alpha test on, backface culling on
@@ -52,6 +61,8 @@
 #include "game.h"
 #include "render.h"
 #include "cube.h"
+#include "fire.h"
+#include "mob.h"
 #include "item.h"
 #include "grid.h"
 #include "matrix.h"
@@ -92,8 +103,10 @@ extern int g_show_clouds;
 #define GEN_COLUMNS_PER_STEP  2
 
 #define KEEP_RADIUS    2        /* chunks this close stay unpacked          */
-#define UNPACKED_SOFT  40       /* above this, packing goes before loading  */
+#define UNPACKED_SOFT  30       /* above this, packing goes before loading  */
 #define LIGHT_RADIUS   1        /* chunks this close keep their light       */
+#define FINE_RADIUS    1        /* chunks this close get a fine mesh        */
+#define MERGE_MAX      4        /* blocks in one quad of a coarse mesh      */
 
 /* =========================================================================
    Chunk struct
@@ -117,6 +130,9 @@ typedef struct {
     int  light_rows;
     IDirect3DVertexBuffer8* vb;
     int  n_opaque, n_cutout, n_plant, n_water;      /* vertex counts       */
+    int  fine;      /* 1 = the mesh has every detail                       */
+    int  spare;     /* quads that only the fine mesh has                   */
+    int  lost;      /* 1 = on disk, but it could not be read               */
 } Chunk;
 
 #define CHUNK_READY(c) ((c)->gen_x >= CHUNK_SIZE)
@@ -129,6 +145,7 @@ static Chunk              s_chunks[CHUNK_TABLE][CHUNK_TABLE];
 static Chunk* s_list = &s_chunks[0][0];
 #define CHUNK_SLOTS (CHUNK_TABLE * CHUNK_TABLE)
 
+static int s_lost = 0;              /* for the message to the player       */
 static IDirect3DTexture8* s_pAtlas = NULL;
 static int s_generation = WORLD_GEN_LATEST;
 static float* s_stage = NULL;           /* STAGE_MAX_QUADS                 */
@@ -224,6 +241,8 @@ static void Chunk_Store(Chunk* c)
     int size;
 
     if (!c->modified || !CHUNK_READY(c)) return;
+    /* What is shown is new terrain.  It must not replace what was built.   */
+    if (c->lost) { c->modified = 0; return; }
     if (c->packed)
     {
         if (ChunkCache_Write(c->p, c->q, c->packed, c->packed_size))
@@ -260,8 +279,8 @@ int Chunks_IsHidden(int w)
 {
     if (w == CLOUD) return !g_show_clouds;
     if (g_game_mode == MODE_SURVIVAL) return 0;
-    if (w == WOOD || w == LEAVES) return !g_show_trees;
-    if (is_plant(w) && w < WATER && w != TORCH) return !g_show_plants;
+    if (is_log(w) || (is_leaves(w) && w != LEAVES_PLACED)) return !g_show_trees;
+    if (is_wild(w)) return !g_show_plants;
     return 0;
 }
 
@@ -274,6 +293,12 @@ int Chunks_GetBlock(int x, int y, int z)
 int Chunks_IsLoaded(int x, int z)
 {
     return Chunk_FindReady(chunked(x), chunked(z)) != NULL;
+}
+
+int Chunks_CavesMissing(int p, int q)
+{
+    Chunk* c = Chunk_Find(p, q);
+    return !c || (c->spare && !c->fine);
 }
 
 int Chunks_HighestBlock(int x, int z)
@@ -294,25 +319,100 @@ int Chunks_HighestBlock(int x, int z)
    Mesh building
 ========================================================================= */
 
+/* Blocks whose own texture is always fully lit */
+static unsigned char s_glow[256];
+static unsigned short s_kind[256];     /* class, pass, and light of a code  */
+
+/* What block id w means for the mesher and for the light.  code is the byte
+   that stands for it in the light region.                                 */
+static void SetClass(int code, int w)
+{
+    int c = CLASS_OPAQUE, pass, emit;
+    if (w == EMPTY || Chunks_IsHidden(w)) c = CLASS_AIR;
+    else if (is_plant(w))                 c = CLASS_PLANT;
+    else if (is_shape(w))                 c = CLASS_SHAPE;
+    else if (is_water(w))                 c = CLASS_WATER;
+    else if (is_transparent(w))           c = CLASS_CUTOUT;
+    s_class[code] = (unsigned char)c;
+
+    /* Clouds do not cast shadows; the sun would flicker as you walk        */
+    pass = (c == CLASS_OPAQUE && w != CLOUD) ? PASS_NONE :
+        is_slab(w) || is_stairs(w) ? PASS_DIM :
+        ((is_leaves(w) || is_water(w)) && c != CLASS_AIR) ?
+        PASS_DIFFUSE : PASS_ALL;
+    emit = (w == TORCH || w == LANTERN || w == LANTERN_HANGING || w == CAMPFIRE) ? 14 :
+        w == CAMPFIRE_LOW ? 7 :
+        w == LUMINITE_BRICK || w == CANDLES ? 12 : w == CRYSTAL ? 10 :
+        w >= FURNACE_LIT && w < FURNACE_LIT + 4 ? 12 : w == GLOWCAP || w == BLACK_RUNES ? 7 :
+        w == LUMINITE_ORE || w == WOKEN_DOOR || (w >= WOKEN_FACE && w < WOKEN_FACE + 4) ? 6 : 0;
+    Light_SetBlock(code, pass, emit);
+    s_kind[code] = (unsigned short)(c | pass << 4 | emit << 8);
+    s_glow[code] = (unsigned char)is_glowing(w);
+}
+
+/* Ids of the bytes in the light region.  Its nine chunks each have a table of
+   wide ids of their own, and FillRegion() merges these.  Together they can
+   have more kinds than there are codes.  The chunk that is meshed goes first,
+   so all of its blocks have a code.  What is left of the codes, and a few
+   bytes that are items and never in the world, goes to its neighbours.
+   After that, a neighbour's block takes the code of one that looks the same
+   from the next chunk: see SameFromOutside().                              */
+static unsigned short s_region[256];
+#define REGION_ID(b)  ((int)s_region[b])
+#define REGION_CODES  (WIDE_SLOTS + HOME_LIMIT - ITEM_SHEARS)
+#define REGION_CODE(k) ((k) < WIDE_SLOTS ? WIDE_CODE + (k) : ITEM_SHEARS + (k) - WIDE_SLOTS)
+
+/* 1 if block w can use this code outside of the chunk that is meshed.  There
+   it only hides faces, holds or gives light, and joins a fence or a table.  */
+static int SameFromOutside(int code, int kind, int w)
+{
+    int other = s_region[code];
+    return s_kind[code] == kind && !is_lattice(w) && !is_lattice(other) &&
+        !Shape_Links(FENCE, w) == !Shape_Links(FENCE, other) &&
+        !Shape_Links(TABLE, w) == !Shape_Links(TABLE, other);
+}
+
+/* Code in the region for wide block w.  used is how many codes are taken.   */
+static int RegionCode(int w, int* used)
+{
+    int i, kind;
+    for (i = 0; i < *used; i++) if (s_region[REGION_CODE(i)] == w) return REGION_CODE(i);
+    if (*used < WIDE_SLOTS)
+    {
+        i = REGION_CODE(*used);         /* a macro: no ++ inside            */
+        (*used)++;
+        s_region[i] = (unsigned short)w;
+        SetClass(i, w);
+        return i;
+    }
+    /* Code 0 is air, and never used for a block.  Look at w with it          */
+    SetClass(0, w);
+    kind = s_kind[0];
+    SetClass(0, EMPTY);
+    for (i = 1; i < ID_FLOOR; i++)
+    {
+        if (i >= ITEM_SHEARS && i < HOME_LIMIT && i >= REGION_CODE(*used)) continue;
+        if (SameFromOutside(i, kind, w)) return i;
+    }
+    if (*used < REGION_CODES)
+    {
+        i = REGION_CODE(*used);         /* a macro: no ++ inside            */
+        (*used)++;
+        s_region[i] = (unsigned short)w;
+        SetClass(i, w);
+        return i;
+    }
+    s_dropped_quads++;                  /* no set of blocks gets here       */
+    return STONE;
+}
+
 static void SetupClasses(void)
 {
     int w;
     for (w = 0; w < 256; w++)
     {
-        int c = CLASS_OPAQUE;
-        if (w == EMPTY || Chunks_IsHidden(w)) c = CLASS_AIR;
-        else if (is_plant(w))                 c = CLASS_PLANT;
-        else if (is_shape(w))                 c = CLASS_SHAPE;
-        else if (is_water(w))                 c = CLASS_WATER;
-        else if (is_transparent(w))           c = CLASS_CUTOUT;
-        s_class[w] = (unsigned char)c;
-
-        /* Clouds do not cast shadows; the sun would flicker as you walk    */
-        Light_SetBlock(w,
-            (c == CLASS_OPAQUE && w != CLOUD) ? PASS_NONE :
-            ((w == LEAVES || w == LEAVES_PLACED || is_water(w)) && c != CLASS_AIR) ?
-            PASS_DIFFUSE : PASS_ALL,
-            w == TORCH ? 14 : w == FURNACE ? 9 : 0);
+        s_region[w] = (unsigned short)(IS_WIDE_CODE(w) ? EMPTY : w);
+        SetClass(w, s_region[w]);
     }
     s_class[ID_FLOOR] = CLASS_OPAQUE;
 
@@ -379,6 +479,35 @@ static int FillRegion(const Chunk* c, unsigned char** region, int* solid)
                         g->data + y * GRID_LAYER + (from[a] + x) * CHUNK_SIZE +
                         from[b], (size_t)count[b]);
         }
+    /* Wide blocks: from the codes of each chunk to those of the region     */
+    {
+        int n, used = 0;
+        for (n = 0; n < 9; n++)
+        {
+            /* The middle one first                                         */
+            static const unsigned char order[9] = { 4, 0, 1, 2, 3, 5, 6, 7, 8 };
+            const BlockGrid* g;
+            unsigned char code[WIDE_SLOTS];
+            int same = 1, i, z;
+            a = order[n] / 3;
+            b = order[n] % 3;
+            g = &nb[a][b]->grid;
+            if (!g->wides) continue;
+            for (i = 0; i < g->wides; i++)
+            {
+                code[i] = (unsigned char)RegionCode(g->wide[i], &used);
+                if (code[i] != WIDE_CODE + i) same = 0;
+            }
+            if (same) continue;
+            for (y = 0; y < g->top; y++)
+                for (x = 0; x < count[a]; x++)
+                {
+                    unsigned char* row = r + LIGHT_IDX(y, to[a] + x, to[b]);
+                    for (z = 0; z < count[b]; z++)
+                        if (IS_WIDE_CODE(row[z])) row[z] = code[row[z] - WIDE_CODE];
+                }
+        }
+    }
     *region = r;
     return rows;
 }
@@ -407,6 +536,13 @@ static DWORD LightColor(int sun, int torch)
     return 0xFF000000 | ((DWORD)sun << 16) | ((DWORD)sun << 8) | (DWORD)sun;
 #endif
 }
+
+/* A coarse mesh leaves out what neither the sun nor a strong light reaches.
+   Crystals, torches, and the walls next to them have to show from afar: without
+   their faces there would be a hole.  The weak light of glowcaps and ore does
+   not count, because caves are full of it, and it would cost 5 MB.         */
+#define LIGHT_FAR    8
+#define TOO_DARK(l)  (!((l) >> 4) && ((l) & 15) < LIGHT_FAR)
 
 #define LIGHT_MIN  8        /* so that unlit caves are not pure black       */
 
@@ -485,21 +621,40 @@ static DWORD CellColor(int l, int shade)
 }
 
 /* Returns the number of quads */
-static int MeshShape(const unsigned char* b, int light, int w,
+static int MeshShape(const unsigned char* b, const unsigned char* l, int raw, int w,
     float x, float y, float z, float* out)
 {
     ShapeBox box[SHAPE_MAX];
     DWORD    colors[6];
     int      joins = 0, i, k, n, quads = 0;
 
-    if (w == FENCE)
-        joins = (Shape_Joins(b[-LIGHT_SIDE]) ? 1 : 0) | (Shape_Joins(b[LIGHT_SIDE]) ? 2 : 0) |
-            (Shape_Joins(b[-1]) ? 4 : 0) | (Shape_Joins(b[1]) ? 8 : 0);
-    for (i = 0; i < 6; i++) colors[i] = CellColor(light, cube_shade(i, w));
+    if (w == FENCE || w == TABLE)
+        joins = (Shape_Links(w, REGION_ID(b[-LIGHT_SIDE])) ? 1 : 0) |
+            (Shape_Links(w, REGION_ID(b[LIGHT_SIDE])) ? 2 : 0) |
+            (Shape_Links(w, REGION_ID(b[-1])) ? 4 : 0) | (Shape_Links(w, REGION_ID(b[1])) ? 8 : 0);
+    for (i = 0; i < 6; i++)
+    {
+        /* Slabs and stairs part two rooms: each face has the light of the
+           side that it looks at                                            */
+        int light = *l;
+        if ((is_slab(w) || is_stairs(w)) && l[s_face_step[i]] != LIGHT_SOLID)
+            light = l[s_face_step[i]];
+        colors[i] = s_glow[raw] ? LightColor(0, cube_shade(i, w) / 2 + 128) :
+            CellColor(light, cube_shade(i, w));
+    }
     n = Shape_Boxes(w, joins, box);
     for (k = 0; k < n; k++)
+    {
+        /* Leave out what lies flat against a solid neighbour               */
+        static const unsigned char axis[6] = { 0, 0, 1, 1, 2, 2 };
+        static const unsigned char edge[6] = { 0, 16, 16, 0, 0, 16 };
+        for (i = 0; i < 6; i++)
+            if ((edge[i] ? box[k].hi : box[k].lo)[axis[i]] == edge[i] &&
+                s_class[b[s_face_step[i]]] == CLASS_OPAQUE)
+                box[k].faces &= (unsigned char)~(1 << i);
         quads += make_box(out + quads * QUAD_FLOATS, box[k].faces, x, y, z,
             box[k].lo, box[k].hi, box[k].tile, colors) / 4;
+    }
     return quads;
 }
 
@@ -513,7 +668,7 @@ static int WaterHeight(int w, int above)
 static int MeshWater(const unsigned char* b, const unsigned char* l, int w,
     float x, float y, float z, float* out)
 {
-    static const unsigned char tile[6] = { 72, 72, 72, 72, 72, 72 };
+    static const unsigned short tile[6] = { 72, 72, 72, 72, 72, 72 };
     unsigned char lo[3] = { 0, 0, 0 }, hi[3] = { 16, 16, 16 };
     DWORD colors[6];
     int   h = WaterHeight(w, b[LIGHT_LAYER]), i, quads = 0;
@@ -540,6 +695,14 @@ static int MeshWater(const unsigned char* b, const unsigned char* l, int w,
     return quads;
 }
 
+/* Make a level quad one block longer in Z.  end is where it ends now.       */
+static void Stretch(float* quad, float end)
+{
+    int k;
+    for (k = 0; k < 4; k++, quad += CRAFT_VERT_FLOATS)
+        if (quad[2] > end - 0.25f) quad[2] += 1.0f;
+}
+
 /* Returns 0 if a neighbour or memory is missing, in which case nothing
    changes.                                                                */
 static int Chunk_Rebuild(Chunk* c)
@@ -550,7 +713,8 @@ static int Chunk_Rebuild(Chunk* c)
     int    bx = c->p * CHUNK_SIZE;
     int    bz = c->q * CHUNK_SIZE;
     int    n_opaque = 0, n_cutout = 0, n_plant = 0, n_water = 0;   /* quads */
-    int    x, y, z;
+    int    x, y, z, spare = 0;
+    int    fine = chunk_dist(c->p, c->q, s_pp, s_pq) <= FINE_RADIUS;
 
     if (!NeighboursReady(c->p, c->q)) return 0;
     rows = FillRegion(c, &region, &solid);
@@ -566,12 +730,18 @@ static int Chunk_Rebuild(Chunk* c)
         for (x = 0; x < CHUNK_SIZE; x++)
         {
             const unsigned char* b = region + LIGHT_IDX(y, x, 0);
+            int    run_w = EMPTY, run_z = -2, run_n = 0;    /* merged ground */
+            int    wet_w = EMPTY, wet_z = -2, wet_n = 0;    /* merged water  */
+            DWORD  run_color = 0, wet_color = 0;
+            float* run_quad = NULL;
+            float* wet_quad = NULL;
             for (z = 0; z < CHUNK_SIZE; z++, b++)
             {
                 const unsigned char* l;
                 DWORD colors[24];
-                int w = *b;
-                int cls = s_class[w];
+                int raw = *b;
+                int w = REGION_ID(raw);
+                int cls = s_class[raw];
                 int nb[6];
                 int faces = 0, inner = 1, i, quads;
 
@@ -585,15 +755,28 @@ static int Chunk_Rebuild(Chunk* c)
                     continue;
                 }
                 if (cls == CLASS_AIR) continue;
+                if (w == STATUE) Mob_Statue(bx + x, y, bz + z);
+
+                if (cls != CLASS_OPAQUE && TOO_DARK(*l))
+                {
+                    spare++;
+                    if (!fine) continue;
+                }
+
+                if (w == TALL_GRASS && ((x * 7 + z * 13) & 2))
+                {
+                    spare++;
+                    if (!fine) continue;
+                }
 
                 if (cls == CLASS_PLANT)
                 {
                     float fx = (float)(bx + x), fy = (float)y, fz = (float)(bz + z);
                     DWORD color;
                     if (n_plant + n_water + 2 > PLANT_MAX_QUADS) { s_dropped_quads += 2; continue; }
-                    if (w == TORCH)
+                    if (w == TORCH || w == GLOWCAP || w == CANDLES)
                     {
-                        PlaceTorch(b, &fx, &fy, &fz);
+                        if (w == TORCH) PlaceTorch(b, &fx, &fy, &fz);
                         color = LightColor(255, 255);
                     }
                     else
@@ -613,9 +796,10 @@ static int Chunk_Rebuild(Chunk* c)
                     static float tmp[SHAPE_MAX * 6 * QUAD_FLOATS];
                     float fx = (float)(bx + x), fy = (float)y, fz = (float)(bz + z);
                     int   room;
+                    if (is_burning(w)) Fire_Add(bx + x, y, bz + z);
                     if (cls == CLASS_SHAPE)
                     {
-                        quads = MeshShape(b, *l, w, fx, fy, fz, tmp);
+                        quads = MeshShape(b, l, raw, w, fx, fy, fz, tmp);
                         room = n_opaque + n_cutout + quads <= STAGE_MAX_QUADS;
                         if (room) n_cutout += quads;
                         if (room) memcpy(s_stage + (STAGE_MAX_QUADS - n_cutout) * QUAD_FLOATS,
@@ -624,6 +808,24 @@ static int Chunk_Rebuild(Chunk* c)
                     else
                     {
                         quads = MeshWater(b, l, w, fx, fy, fz, tmp);
+                        if (!fine && quads == 1 && s_class[b[LIGHT_LAYER]] != CLASS_OPAQUE &&
+                            tmp[1] == tmp[CRAFT_VERT_FLOATS + 1])
+                        {
+                            /* Open water: only its surface                 */
+                            DWORD color = ((const DWORD*)tmp)[3];
+                            if (w == wet_w && color == wet_color && z == wet_z + 1 &&
+                                wet_n < MERGE_MAX)
+                            {
+                                Stretch(wet_quad, fz - 0.5f);
+                                wet_z = z;
+                                wet_n++;
+                                spare++;
+                                continue;
+                            }
+                            wet_w = w; wet_color = color; wet_z = z; wet_n = 1;
+                            wet_quad = s_plant_stage +
+                                (PLANT_MAX_QUADS - n_water - 1) * QUAD_FLOATS;
+                        }
                         room = n_plant + n_water + quads <= PLANT_MAX_QUADS;
                         if (room) n_water += quads;
                         if (room) memcpy(s_plant_stage + (PLANT_MAX_QUADS - n_water) * QUAD_FLOATS,
@@ -637,21 +839,66 @@ static int Chunk_Rebuild(Chunk* c)
                 {
                     nb[i] = b[s_face_step[i]];
                     if (s_class[nb[i]] == CLASS_OPAQUE) continue;
-                    if (nb[i] == w && w == GLASS) continue; /* one pane     */
-                    if (nb[i] != w) inner = 0;
+                    if (nb[i] == raw && is_lattice(w)) continue;    /* one pane */
+                    if (i == 2)
+                    {
+                        int over = REGION_ID(nb[i]);
+                        if (is_slab(over) || is_stairs(over)) continue;  /* covered */
+                    }
+                    if (!s_glow[raw] && TOO_DARK(l[s_face_step[i]]))
+                    {
+                        spare++;
+                        if (!fine) { inner = 0; continue; }
+                    }
+                    if (is_leaves(w) && is_leaves(nb[i]))
+                    {
+                        spare++;
+                        if (!fine) continue;
+                    }
+                    if (nb[i] != raw) inner = 0;
                     faces |= 1 << i;
                 }
                 if (!faces) continue;
 
                 /* Leaves deep inside a tree are never seen                 */
-                if ((w == LEAVES || w == LEAVES_PLACED) && inner) continue;
+                if (is_leaves(w) && inner) continue;
 
                 quads = 0;
+                if (!fine && (faces & FACE_TOP) && cls == CLASS_OPAQUE)
+                {
+                    DWORD top[4];
+                    FaceColors(l + s_face_step[2], 2, cube_shade(2, w), top);
+                    if (top[0] == top[1] && top[0] == top[2] && top[0] == top[3])
+                    {
+                        if (w == run_w && top[0] == run_color && z == run_z + 1 &&
+                            run_n < MERGE_MAX)
+                        {
+                            /* Stretch the quad of the block before this one */
+                            Stretch(run_quad, (float)(bz + z) - 0.5f);
+                            run_z = z;
+                            run_n++;
+                            faces &= ~FACE_TOP;
+                            spare++;
+                            if (!faces) continue;
+                        }
+                        else
+                        {
+                            run_w = w; run_color = top[0]; run_z = z; run_n = 1;
+                            run_quad = s_stage + (n_opaque + ((faces & FACE_LEFT) != 0) +
+                                ((faces & FACE_RIGHT) != 0)) * QUAD_FLOATS;
+                        }
+                    }
+                }
                 for (i = 0; i < 6; i++)
                 {
                     if (!(faces & (1 << i))) continue;
                     FaceColors(l + s_face_step[i], i, cube_shade(i, w),
                         colors + quads * 4);
+                    if (s_glow[raw])
+                    {
+                        int k, v = cube_shade(i, w) / 2 + 128;
+                        for (k = 0; k < 4; k++) colors[quads * 4 + k] = LightColor(0, v);
+                    }
                     quads++;
                 }
                 if (n_opaque + n_cutout + quads > STAGE_MAX_QUADS)
@@ -679,6 +926,8 @@ static int Chunk_Rebuild(Chunk* c)
     /* Upload */
     if (c->vb) { c->vb->Release(); c->vb = NULL; }
     c->n_opaque = c->n_cutout = c->n_plant = c->n_water = 0;
+    c->fine = fine;
+    c->spare = spare;
     c->dirty = 0;
     c->urgent = 0;
     s_stats.rebuilds++;
@@ -741,7 +990,10 @@ static Chunk* Chunk_Begin(int p, int q)
     if (c->active) Chunk_Free(c);
     c->p = p;
     c->q = q;
+    c->lost = 0;
     c->read = ChunkCache_BeginRead(p, q);
+    /* No memory for the read: try again in a later frame                   */
+    if (!c->read && ChunkCache_Has(p, q)) return NULL;
     if (!c->read && !grid_alloc(&c->grid, p * CHUNK_SIZE, q * CHUNK_SIZE))
         return NULL;
     c->active = 1;
@@ -760,8 +1012,10 @@ static int Chunk_PollRead(Chunk* c)
         c->gen_x = CHUNK_SIZE;
         c->edited = 1;      /* only edited chunks are on disk               */
         Chunk_Migrate(c);
+        return 1;
     }
-    else if (!grid_alloc(&c->grid, c->p * CHUNK_SIZE, c->q * CHUNK_SIZE))
+    if (r == -1) c->lost = s_lost = 1;
+    if (!grid_alloc(&c->grid, c->p * CHUNK_SIZE, c->q * CHUNK_SIZE))
     {
         c->active = 0;      /* no memory: start over in a later frame      */
     }
@@ -777,6 +1031,7 @@ static void Chunk_Generate(Chunk* c, int columns)
         WORLD_GEN_FIRST : s_generation);
     create_world_columns(c->p, c->q, c->gen_x, end, s_survival_world,
         WorldCallback, &c->grid);
+    world_generation(s_generation);         /* for the map and the weather */
     c->gen_x = end;
     c->top = c->grid.top;
     if (CHUNK_READY(c)) Chunk_Migrate(c);
@@ -872,8 +1127,8 @@ static void SwizzleTexture(const void* src, UINT depth,
 
 /* =========================================================================
    Block atlas
-   texture.png is 256x256 with 16x16 tiles and no gaps.  The loader rebuilds
-   it as a 512x512 texture with an 8 px clamped gutter around each tile and
+   texture.png is 256x512 with 16x16 tiles and no gaps.  The loader rebuilds
+   it as a 512x1024 texture of 16 bits with an 8 px clamped gutter around each tile and
    3 extra mip levels.  See cube.h for the layout.
 ========================================================================= */
 
@@ -976,6 +1231,8 @@ static void HalveTile(unsigned char t[16][16][4], int size, int opaque_256)
             t[y][x][3] = (t[y][x][3] >= cut) ? 255 : 0;
 }
 
+#define VERSION_AT  ((256 * 256 + 240) * 4)
+
 static HRESULT LoadAtlas(const char* path, IDirect3DTexture8** ppTex)
 {
     IDirect3DTexture8* pTex = NULL;
@@ -984,7 +1241,7 @@ static HRESULT LoadAtlas(const char* path, IDirect3DTexture8** ppTex)
     unsigned char  t[16][16][4];
     DWORD          size = 0;
     unsigned       w = 0, h = 0, err;
-    int            tile, x, y, k, i;
+    int            tile, x, y, k;
     HRESULT        hr = E_FAIL;
 
     *ppTex = NULL;
@@ -994,8 +1251,8 @@ static HRESULT LoadAtlas(const char* path, IDirect3DTexture8** ppTex)
         err = lodepng_decode32(&rgba, &w, &h, file, (size_t)size);
         free(file);
         /* The first pixel of tile 255 names the version of the tiles       */
-        if (err || !rgba || w != 256 || h != 256 || rgba[240 * 4] != 88 ||
-            rgba[240 * 4 + 1] != 66 || rgba[240 * 4 + 2] < ATLAS_VERSION)
+        if (err || !rgba || w != 256 || h != TILES || rgba[VERSION_AT] != 88 ||
+            rgba[VERSION_AT + 1] != 66 || rgba[VERSION_AT + 2] < ATLAS_VERSION)
         {
             if (rgba) free(rgba);
             rgba = NULL;
@@ -1014,13 +1271,13 @@ static HRESULT LoadAtlas(const char* path, IDirect3DTexture8** ppTex)
     for (k = 0; k < ATLAS_LEVELS; k++)
     {
         int n = ATLAS_SIZE >> k;
-        level[k] = (unsigned char*)calloc((size_t)(n * n), 4);
+        level[k] = (unsigned char*)calloc((size_t)(n * n * 2), 2);
         if (!level[k]) goto done;
     }
 
-    for (tile = 0; tile < 256; tile++)
+    for (tile = 0; tile < TILES; tile++)
     {
-        int opaque = 0;
+        int opaque = 0, sum[3] = { 0, 0, 0 };
         int tx = (tile & 15) * 16, ty = (tile >> 4) * 16;
 
         /* The PNG is top-down, and tile rows count from the bottom.
@@ -1030,7 +1287,7 @@ static HRESULT LoadAtlas(const char* path, IDirect3DTexture8** ppTex)
             for (x = 0; x < 16; x++)
             {
                 const unsigned char* s =
-                    rgba + ((255 - (ty + y)) * 256 + tx + x) * 4;
+                    rgba + ((TILES - 1 - (ty + y)) * 256 + tx + x) * 4;
                 int clear = s[3] < 128 || (s[0] > 200 && s[1] < 30 && s[2] > 200);
                 t[y][x][0] = clear ? 0 : s[2];
                 t[y][x][1] = clear ? 0 : s[1];
@@ -1038,17 +1295,19 @@ static HRESULT LoadAtlas(const char* path, IDirect3DTexture8** ppTex)
                 t[y][x][3] = clear ? 0 : 255;
                 opaque += !clear;
                 if (!clear) g_tile_mask[tile][y] |= (unsigned short)(1 << x);
+                if (!clear) { sum[0] += s[0]; sum[1] += s[1]; sum[2] += s[2]; }
             }
         }
         if (!opaque) continue;
+        g_tile_color[tile] = 0xFF000000 | ((sum[0] / opaque) << 16) | ((sum[1] / opaque) << 8) | (sum[2] / opaque);
         if (opaque < 256) DilateTile(t);
 
         for (k = 0; k < ATLAS_LEVELS; k++)
         {
             int ts = ATLAS_TILE >> k, cell = ATLAS_CELL >> k;
             int gut = ATLAS_GUTTER >> k, stride = ATLAS_SIZE >> k;
-            unsigned char* dst = level[k] +
-                ((tile >> 4) * cell * stride + (tile & 15) * cell) * 4;
+            unsigned short* dst = (unsigned short*)level[k] +
+                (tile >> 4) * cell * stride + (tile & 15) * cell;
             for (y = 0; y < cell; y++)
             {
                 int sy = y - gut;
@@ -1059,16 +1318,21 @@ static HRESULT LoadAtlas(const char* path, IDirect3DTexture8** ppTex)
                     int sx = x - gut;
                     if (sx < 0) sx = 0;
                     if (sx > ts - 1) sx = ts - 1;
-                    for (i = 0; i < 4; i++)
-                        dst[(y * stride + x) * 4 + i] = t[sy][sx][i];
+                    /* A1R5G5B5.  The eye does not miss the other bits in
+                       textures like these, and it is half the memory.     */
+                    dst[y * stride + x] = (unsigned short)(
+                        (t[sy][sx][3] >= 128 ? 0x8000 : 0) |
+                        (((t[sy][sx][2] * 31 + 127) / 255) << 10) |
+                        (((t[sy][sx][1] * 31 + 127) / 255) << 5) |
+                        ((t[sy][sx][0] * 31 + 127) / 255));
                 }
             }
             if (k + 1 < ATLAS_LEVELS) HalveTile(t, ts, opaque);
         }
     }
 
-    hr = D3DXCreateTexture(g_pd3dDevice, ATLAS_SIZE, ATLAS_SIZE,
-        ATLAS_LEVELS, 0, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &pTex);
+    hr = D3DXCreateTexture(g_pd3dDevice, ATLAS_SIZE, ATLAS_SIZE * 2,
+        ATLAS_LEVELS, 0, D3DFMT_A1R5G5B5, D3DPOOL_DEFAULT, &pTex);
     if (FAILED(hr)) goto done;
     for (k = 0; k < ATLAS_LEVELS; k++)
     {
@@ -1076,7 +1340,7 @@ static HRESULT LoadAtlas(const char* path, IDirect3DTexture8** ppTex)
         UINT n = (UINT)(ATLAS_SIZE >> k);
         hr = pTex->LockRect((UINT)k, &lr, NULL, 0);
         if (FAILED(hr)) { pTex->Release(); pTex = NULL; goto done; }
-        SwizzleTexture(level[k], 4, n, n, lr.pBits);
+        SwizzleTexture(level[k], 2, n, n * 2, lr.pBits);
         pTex->UnlockRect((UINT)k);
     }
     *ppTex = pTex;
@@ -1092,7 +1356,7 @@ done:
    Public API
 ========================================================================= */
 
-HRESULT Chunks_Init(int seed)
+HRESULT Chunks_Init(void)
 {
     memset(s_chunks, 0, sizeof(s_chunks));
 
@@ -1102,10 +1366,6 @@ HRESULT Chunks_Init(int seed)
     if (!s_stage || !s_plant_stage || !Light_Init())
         return E_OUTOFMEMORY;
 
-    /* Open or create D:\chunks.dat                                        */
-    if (!ChunkCache_Init(seed))
-        return E_FAIL;
-
     if (FAILED(LoadAtlas("D:\\tex\\texture.png", &s_pAtlas))) return E_FAIL;
     if (!Voxel_Build()) Trace("no memory for the item models");
     return S_OK;
@@ -1113,8 +1373,10 @@ HRESULT Chunks_Init(int seed)
 
 void Chunks_SetWorld(int seed, int survival, int generation)
 {
+    world_raise_first(generation >= WORLD_GEN_LANDS);
     s_generation = generation;
     world_seed(seed);
+    world_generation(generation);
     s_survival_world = survival;
     SetupClasses();
 }
@@ -1157,6 +1419,13 @@ int Chunks_FlushOne(void)
         return !c->modified;    /* 0 on a write error, so callers stop     */
     }
     return 0;
+}
+
+int Chunks_TakeReadError(void)
+{
+    int lost = s_lost;
+    s_lost = 0;
+    return lost;
 }
 
 void Chunks_FlushAll(void)
@@ -1374,10 +1643,36 @@ static void StreamAll(void (*progress_cb)(int done, int total))
 
 static void SetCentre(float px, float pz, int render_r)
 {
+    int i;
     s_pp = chunked(FastRound(px));
     s_pq = chunked(FastRound(pz));
     s_render_r = render_r;
     s_world_on = 1;
+    for (i = 0; i < CHUNK_SLOTS; i++)
+    {
+        /* Refine chunks that came close, and go back one chunk later than
+           that, so that an edge does not flip back and forth               */
+        Chunk* c = &s_list[i];
+        int    d;
+        if (!c->active || c->dirty) continue;
+        d = chunk_dist(c->p, c->q, s_pp, s_pq);
+        if (d > render_r)
+        {
+            /* Out of view.  Keep the blocks, which are small when packed,
+               but not the mesh.  The margin is for a player who walks back
+               and forth over the edge of a chunk                          */
+            float ax = fabsf(px - (float)(c->p * CHUNK_SIZE + CHUNK_SIZE / 2));
+            float az = fabsf(pz - (float)(c->q * CHUNK_SIZE + CHUNK_SIZE / 2));
+            if ((ax > az ? ax : az) < (float)(render_r * CHUNK_SIZE + CHUNK_SIZE / 2) + 8.0f)
+                continue;
+            if (c->vb) { c->vb->Release(); c->vb = NULL; }
+            c->n_opaque = c->n_cutout = c->n_plant = c->n_water = 0;
+            c->dirty = 1;
+            continue;
+        }
+        if (!c->spare) continue;
+        if (c->fine ? d > FINE_RADIUS + 1 : d <= FINE_RADIUS) c->dirty = 1;
+    }
     EvictFar(s_pp, s_pq, render_r + 2);
 }
 

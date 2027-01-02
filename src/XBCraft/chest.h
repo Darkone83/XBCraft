@@ -15,9 +15,9 @@ void Chest_Clear(void);
 /* Slots of the chest at this position.  Creates an empty one if needed, and
    returns NULL if the table is full.                                       */
 ItemStack* Chest_Open(int x, int y, int z);
+void Chest_Lift(int dy);            /* after a world was raised             */
 int  Chest_IsEmpty(int x, int y, int z);
 void Chest_Save(int seed);
 int  Chest_Load(int seed);
-void Chest_DeleteSave(void);
 
 #endif /* _chest_h_ */

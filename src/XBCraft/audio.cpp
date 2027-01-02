@@ -86,7 +86,7 @@ static long VolumeOf(float db)
 typedef struct { int id; long volume; DWORD rate; } SfxCall;
 
 static IDirectSoundBuffer* s_sfx[AUDIO_SFX_MAX];
-static DWORD               s_sfxRate = 22050;
+static DWORD               s_sfxRate[AUDIO_SFX_MAX];
 static SfxCall             s_queue[SFX_QUEUE];
 static int                 s_queued = 0;
 static CRITICAL_SECTION    s_queueLock;     /* never held during a DS call  */
@@ -527,15 +527,14 @@ int Audio_SfxLoad(const char* pszPath, int nExpected)
     if (!file) return 0;
 
     h = (const Head*)file;
-    if (got != size || memcmp(h->magic, "XSFX", 4) || h->version != 1 ||
+    if (got != size || memcmp(h->magic, "XSFX", 4) || h->version != 2 ||
         (int)h->count != nExpected || h->count > AUDIO_SFX_MAX ||
-        h->rate < 8000 || h->rate > 48000 || size < sizeof(Head) + h->count * 8)
+        h->rate < 8000 || h->rate > 48000 || size < sizeof(Head) + h->count * 12)
     {
         Trace("sfx.bin does not match this build");
         free(file);
         return 0;
     }
-    s_sfxRate = h->rate;
     table = (const DWORD*)(file + sizeof(Head));
 
     ZeroMemory(&wfx, sizeof(wfx));
@@ -549,8 +548,13 @@ int Audio_SfxLoad(const char* pszPath, int nExpected)
     EnterCriticalSection(&s_dsLock);
     for (i = 0; i < nExpected; i++)
     {
-        DWORD ofs = table[i * 2], bytes = table[i * 2 + 1], n = 0;
+        DWORD ofs = table[i * 3], bytes = table[i * 3 + 1], n = 0;
         void* p = NULL;
+        /* Dull sounds are stored at a lower rate                          */
+        s_sfxRate[i] = table[i * 3 + 2];
+        if (s_sfxRate[i] < 4000 || s_sfxRate[i] > 48000) continue;
+        wfx.nSamplesPerSec = s_sfxRate[i];
+        wfx.nAvgBytesPerSec = s_sfxRate[i] * 2;
         if (!bytes || ofs > size || bytes > size - ofs) continue;
         ZeroMemory(&desc, sizeof(desc));
         desc.dwSize = sizeof(desc);
@@ -594,7 +598,7 @@ void Audio_SfxPlay(int id, float db, float pitch)
         c = &s_queue[i];
         if (i == s_queued || VolumeOf(db) > c->volume) c->volume = VolumeOf(db);
         c->id = id;
-        c->rate = (DWORD)((float)s_sfxRate * pitch);
+        c->rate = (DWORD)((float)s_sfxRate[id] * pitch);
         if (i == s_queued) s_queued++;
     }
     LeaveCriticalSection(&s_queueLock);

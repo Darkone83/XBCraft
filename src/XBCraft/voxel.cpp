@@ -9,6 +9,7 @@
 #include "cube.h"
 #include "item.h"
 #include "render.h"
+#include "shape.h"
 #include "voxel.h"
 
 #define THICK   (0.5f / 16.0f)      /* half of one pixel                    */
@@ -16,10 +17,11 @@
 typedef struct { float x, y, z; DWORD c; float u, v; } VoxelVert;
 typedef struct { int first, quads; } Model;
 
-unsigned short g_tile_mask[256][16];
+unsigned short g_tile_mask[TILES][16];
+DWORD g_tile_color[TILES];
 
 static IDirect3DVertexBuffer8* s_vb = NULL;
-static Model s_model[ITEM_LIMIT];
+static Model s_model[ID_TOP];
 
 int Voxel_IsCube(int id) { return item_tile(id) < 0; }
 int Voxel_Quads(int id) { return s_model[id].quads; }
@@ -42,11 +44,12 @@ static int Rim(int tile, VoxelVert* v)
     /* Left, right, bottom, top */
     static const int   ox[4] = { -1, 1, 0, 0 }, oy[4] = { 0, 0, -1, 1 };
     static const DWORD shade[4] = { 0xFFB0B0B0, 0xFFB0B0B0, 0xFF808080, 0xFFFFFFFF };
-    float u0, v0, u1, v1, px;
+    float u0, v0, u1, v1, px, py;
     int   side, a, b, start, n = 0;
 
     atlas_uv(tile, &u0, &v0, &u1, &v1);
     px = (u1 - u0) / 16.0f;
+    py = (v1 - v0) / 16.0f;
     for (side = 0; side < 4; side++)
         for (a = 0; a < 16; a++)
             for (b = 0; b < 16; b++)
@@ -65,10 +68,10 @@ static int Rim(int tile, VoxelVert* v)
                 at = (float)(a + (side & 1)) / 16.0f - 0.5f;
                 lo = (float)start / 16.0f - 0.5f;
                 hi = (float)(b + 1) / 16.0f - 0.5f;
-                mid = ((float)a + 0.5f) * px;
+                mid = ((float)a + 0.5f) * (side < 2 ? px : py);
                 if (side < 2)
                 {
-                    float w0 = v0 + (float)start * px, w1 = v0 + (float)(b + 1) * px;
+                    float w0 = v0 + (float)start * py, w1 = v0 + (float)(b + 1) * py;
                     Put(v + 0, at, lo, -THICK, shade[side], u0 + mid, w0);
                     Put(v + 1, at, lo, THICK, shade[side], u0 + mid, w0);
                     Put(v + 2, at, hi, THICK, shade[side], u0 + mid, w1);
@@ -105,17 +108,19 @@ static void Flat(int tile, VoxelVert* v)
 
 int Voxel_Build(void)
 {
+    VoxelVert cube[48];
     BYTE* p = NULL;
     int   id, n = 0;
 
     Voxel_Free();
     memset(s_model, 0, sizeof(s_model));
-    for (id = 1; id < ITEM_LIMIT; id++)
+    for (id = 1; id < ID_TOP; id++)
     {
         int tile = item_tile(id);
-        if (id == CLOUD || (id > TORCH && id < COLOR_00)) continue;
+        if (id == CLOUD || !is_item(id)) continue;
         s_model[id].first = n * 4;
-        s_model[id].quads = tile < 0 ? 6 : 2 + Rim(tile, NULL);
+        s_model[id].quads = tile >= 0 ? 2 + Rim(tile, NULL) :
+            is_shape(id) ? Shape_Model(id, (float*)cube) / 4 : 6;
         n += s_model[id].quads;
     }
     if (FAILED(g_pd3dDevice->CreateVertexBuffer((UINT)n * 4 * sizeof(VoxelVert),
@@ -125,16 +130,16 @@ int Voxel_Build(void)
         return 0;
     }
     if (FAILED(s_vb->Lock(0, 0, &p, 0))) { Voxel_Free(); return 0; }
-    for (id = 1; id < ITEM_LIMIT; id++)
+    for (id = 1; id < ID_TOP; id++)
     {
         /* Built on the stack first: buffer memory is slow to read, and
            make_cube() may not write in order                               */
-        VoxelVert cube[24];
         VoxelVert* v = (VoxelVert*)p + s_model[id].first;
         if (!s_model[id].quads) continue;
         if (item_tile(id) >= 0) { Flat(item_tile(id), v); continue; }
-        make_cube((float*)cube, FACE_ALL, 0.0f, 0.0f, 0.0f, 0.5f, id, NULL);
-        memcpy(v, cube, sizeof(cube));
+        if (is_shape(id)) Shape_Model(id, (float*)cube);
+        else make_cube((float*)cube, FACE_ALL, 0.0f, 0.0f, 0.0f, 0.5f, id, NULL);
+        memcpy(v, cube, s_model[id].quads * 4 * sizeof(VoxelVert));
     }
     s_vb->Unlock();
     return n;
@@ -171,7 +176,7 @@ int Voxel_Begin(void)
 void Voxel_Draw(int id, const float* m, DWORD light)
 {
     D3DMATRIX world;
-    if (id <= 0 || id >= ITEM_LIMIT || !s_model[id].quads) return;
+    if (id <= 0 || id >= ID_TOP || !s_model[id].quads) return;
     memcpy(&world, m, sizeof(world));
     g_pd3dDevice->SetRenderState(D3DRS_TEXTUREFACTOR, light);
     g_pd3dDevice->SetTransform(D3DTS_WORLD, &world);

@@ -11,11 +11,14 @@
 
 #include <xtl.h>
 #include "survival.h"
+#include "smelt.h"
 
 void Hud_Init(void);            /* outside BeginScene                      */
 void Hud_Shutdown(void);
 
 void Hud_DrawCrosshair(void);
+/* Coloured brackets around the crosshair that fade out                     */
+void Hud_Pulse(DWORD color);
 /* swing: 0 at rest, otherwise a running phase in radians                  */
 void Hud_DrawHeld(int id, DWORD light, float swing);
 /* Mining bar, 0..1.  Red if the block will not drop anything.             */
@@ -52,8 +55,21 @@ void Hud_ChestOpen(ItemStack* slots);
 int  Hud_ChestUpdate(WORD held, WORD pressed);
 void Hud_ChestDraw(void);
 
+/* A furnace next to the inventory                                          */
+void Hud_FurnaceOpen(Furnace* f);
+int  Hud_FurnaceUpdate(WORD held, WORD pressed);
+void Hud_FurnaceDraw(void);
+/* The workbench: craft, repair, and take apart.  Hud_InvUpdate() and
+   Hud_InvDraw() run it.                                                    */
+void Hud_BenchOpen(void);
+
 void Hud_GuideOpen(void);       /* guide only, for menus and creative mode */
 int  Hud_InvUpdate(WORD held, WORD pressed);
 void Hud_InvDraw(void);
+
+/* The mini map in the corner.  rx is the direction of the view.            */
+void Hud_DrawMap(float x, float z, float rx, int survival);
+/* Direction of home from straight ahead, for the needle of the compass      */
+void Hud_Compass(float angle);
 
 #endif /* _hud_h_ */

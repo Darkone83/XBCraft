@@ -9,12 +9,12 @@ tile 255 in texture.png with it, and the game compares that to ATLAS_VERSION.
 """
 import os
 from PIL import Image
-VERSION = 2
+VERSION = 8
 SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "src", "XBCraft")
 png = os.path.join(SRC, "Media", "tex", "texture.png")
 im = Image.open(png).convert("RGBA")
-if im.getpixel((240, 0)) != (88, 66, VERSION, 255):
-    im.putpixel((240, 0), (88, 66, VERSION, 255))
+if im.getpixel((240, 256)) != (88, 66, VERSION, 255):
+    im.putpixel((240, 256), (88, 66, VERSION, 255))
     im.save(png, optimize=True)
 data = open(png, "rb").read()
 with open(os.path.join(SRC, "atlas_png.h"), "w") as f:

@@ -181,18 +181,60 @@ typedef struct {
     /* data follows */
 } SaveJob;
 
+static void WithEnding(char* out, const char* path, const char* ending)
+{
+    char* dot;
+    strcpy(out, path);
+    dot = strrchr(out, '.');
+    if (dot) *dot = '\0';
+    strcat(out, ending);
+}
+
+int Stream_FinishFile(const char* path)
+{
+    char   ready[64];
+    HANDLE hf;
+    DWORD  error;
+
+    WithEnding(ready, path, ".new");
+    hf = CreateFileA(ready, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (hf == INVALID_HANDLE_VALUE)
+    {
+        error = GetLastError();
+        return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
+    }
+    CloseHandle(hf);
+    DeleteFileA(path);
+    return MoveFileA(ready, path) != 0;
+}
+
+int Stream_WriteFile(const char* path, const void* data, int size)
+{
+    char   part[64], ready[64];
+    HANDLE hf;
+    DWORD  n = 0;
+    int    ok;
+
+    if (!Stream_FinishFile(path)) return 0;
+    WithEnding(part, path, ".tmp");
+    WithEnding(ready, path, ".new");
+    hf = CreateFileA(part, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hf == INVALID_HANDLE_VALUE) return 0;
+    ok = WriteFile(hf, data, (DWORD)size, &n, NULL) && n == (DWORD)size;
+    if (ok) ok = FlushFileBuffers(hf) != 0;
+    CloseHandle(hf);
+    if (!ok || !MoveFileA(part, ready))
+    {
+        DeleteFileA(part);
+        return 0;
+    }
+    return Stream_FinishFile(path);
+}
+
 static int RunSave(StreamJob* job)
 {
     SaveJob* s = (SaveJob*)job;
-    HANDLE   hf;
-    DWORD    n = 0;
-
-    hf = CreateFileA(s->path, GENERIC_WRITE, 0, NULL,
-        CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (hf == INVALID_HANDLE_VALUE) return 0;
-    if (!WriteFile(hf, s + 1, (DWORD)s->size, &n, NULL)) n = 0;
-    CloseHandle(hf);
-    return n == (DWORD)s->size;
+    return Stream_WriteFile(s->path, s + 1, s->size);
 }
 
 void Stream_SaveFile(const char* path, const void* data, int size)

@@ -38,17 +38,27 @@
 ------------------------------------------------------------------------- */
 
 /* Open or create D:\chunks.dat for the given seed.
-   If the file exists with a different seed it is deleted and recreated.
-   Returns 1 on success, 0 on failure.                                     */
+   Returns 1 on success.  Returns 0 if the file exists but cannot be read, is
+   damaged, or has a different seed.  It is never deleted or replaced.     */
 int  ChunkCache_Init(int seed);
 
 /* Read the seed of the world saved in D:\\chunks.dat without opening it for
-   use.  Returns 0 if there is no usable file.  Pass the result to
-   ChunkCache_Init() at boot; any other seed deletes the saved world.      */
+   use.  Returns 1, 0 if there is no such file, -1 if it cannot be read, or
+   -2 if it is damaged.                                                    */
 int  ChunkCache_StoredSeed(int* seed);
+
+/* The same check for any chunk file */
+int  ChunkCache_Probe(const char* path);
+
+/* Finish the upgrade of a v1.1 file that was interrupted                  */
+void ChunkCache_Recover(const char* dir);
 
 /* Finish all pending writes and close the file.                           */
 void ChunkCache_Shutdown(void);
+
+/* Walk through the index.  Returns 1 and the chunk in slot i, 0 if the slot is
+   empty, or -1 after the last one.                                         */
+int  ChunkCache_Entry(int i, int* p, int* q);
 
 /* -------------------------------------------------------------------------
    Packed chunks
@@ -73,9 +83,10 @@ typedef struct CCRead CCRead;
 
 /* Start loading chunk (p,q).  Returns NULL if it is not in the file.      */
 CCRead* ChunkCache_BeginRead(int p, int q);
+int     ChunkCache_Has(int p, int q);       /* NULL meant too little memory */
 
 /* 0 = still loading.  Otherwise frees the read and returns 1 (the caller
-   owns *data) or -1 (the read failed or the data is corrupt).             */
+   owns *data), -1 (the disk could not read it), or -2 (it is damaged).    */
 int  ChunkCache_PollRead(CCRead* r, unsigned char** data, int* size, int* top);
 void ChunkCache_CancelRead(CCRead* r);
 

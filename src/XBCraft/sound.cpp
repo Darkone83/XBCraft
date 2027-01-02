@@ -92,12 +92,35 @@ static const Material s_glass = { SND_STEP_STONE1, 3, SND_DIG_STONE1, 3, SND_BRE
 
 static const Material* MaterialOf(int w)
 {
-    if (is_shape(w)) return &s_wood;
+    w = block_kind(w);
+    if (is_log(w)) return &s_wood;
+    if (is_leaves(w)) return &s_earth;
+    if (w == LANTERN || w == LANTERN_HANGING) return &s_glass;
+    if (w >= RUG && w < RUG + 4) return &s_earth;
+    if (is_slab(w) || is_stairs(w))
+        switch (block_material(w))
+        {
+        case MATERIAL_PLANK: case MATERIAL_PINE: case MATERIAL_BIRCH: case MATERIAL_BOG:
+            return &s_wood;
+        case MATERIAL_THATCH: return &s_earth;
+        default:              return &s_stone;
+        }
+    if (w >= PINE_PLANK && w <= TIMBER_FRAME) return &s_wood;
+    if (w == REED_MAT || (w >= COBWEB && w < COBWEB + 4)) return &s_earth;
+    if (w == CRYSTAL || (w >= POT && w <= VASE)) return &s_glass;
+    if (w == BONES || w == CANDLES) return &s_wood;
+    if (w == CHAIN) return &s_stone;
+    if (is_shape(w) && w != CACTUS && !is_lily(w)) return &s_wood;
     switch (w)
     {
     case TORCH:
-    case WOOD: case PLANK: case CHEST: case WORKBENCH:
+    case WOOD: case PLANK: case CHEST: case CHEST_LOOT: case WORKBENCH:
         return &s_wood;
+    case CLAY: case MUD: case CACTUS: case LILY: case LILY_FLOWER:
+        return &s_earth;
+    case BOOKSHELF: case PANEL:
+        return &s_wood;
+    case HAY: case THATCH: case COMPOST:
     case GRASS: case DIRT: case LEAVES: case LEAVES_PLACED:
         return &s_earth;
     case SAND: case SNOW:

@@ -24,8 +24,9 @@ CLIPS = ["idle", "walk", "attack", "hurt", "die"]
 FLAGS = dict(hostile=1, slow_fall=2, groups=4, sun_dies=8)
 AI = dict(wander=1, flee=2, chase=4, melee=8, leap=16, shoot=32, keepaway=64)
 # Must match item.h
-ITEMS = dict(coal=65, wood_sword=79, stone_sword=80, iron_sword=81,
-             raw_meat=82, cooked_meat=83, wool=84, feather=85, cloth=86, silk=87)
+ITEMS = dict(coal=65, iron_ingot=66, wood_sword=79, stone_sword=80, iron_sword=81,
+             raw_meat=82, cooked_meat=83, wool=84, feather=85, cloth=86, silk=87,
+             raw_luminite=99, luminite=100, knuckle=102, moss=113)
 
 HEADER = struct.Struct("<IHH16sI HHhh f ff ff HH BBBB 12B HHHH BBBB IIII IIII")
 PART, CLIP = struct.Struct("<bBHHH3f"), struct.Struct("<HHHH")

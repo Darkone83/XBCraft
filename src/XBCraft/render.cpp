@@ -36,7 +36,7 @@ DWORD             g_dwDisplayW = 640;
 DWORD             g_dwDisplayH = 480;
 
 int g_video_res = VIDEO_AUTO;
-int g_video_aa = 1;
+int g_video_aa = 0;
 
 static int         s_samples = 1;
 static const char* s_mode = "480i";

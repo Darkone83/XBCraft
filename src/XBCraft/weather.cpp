@@ -32,7 +32,7 @@
 #define HEAR_RAIN      7
 
 typedef struct { float x, y, z; DWORD c; } WetVert;
-typedef struct { int x, z, top, cold, valid; } Column;
+typedef struct { int x, z, top, cold, dry, valid; } Column;
 
 int g_weather = 1;
 
@@ -89,7 +89,10 @@ float Weather_Strength(void) { return s_strength; }
 
 int Weather_RainsAt(int x, int z)
 {
-    return s_strength > 0.5f && !world_is_cold(x, z);
+    int biome;
+    if (s_strength <= 0.5f) return 0;
+    biome = world_biome(x, z);
+    return biome != BIOME_COLD && biome != BIOME_DESERT;
 }
 
 float Weather_Daylight(float daylight)
@@ -142,10 +145,17 @@ static void ScanColumns(int cx, int cz)
         Column* c = ColumnAt(x, z);
         s_scan = (s_scan + 1) % (AREA * AREA);
         if (!Chunks_IsLoaded(x, z)) { c->valid = 0; continue; }
-        if (!c->valid || c->x != x || c->z != z) c->cold = world_is_cold(x, z);
+        if (!c->valid || c->x != x || c->z != z)
+        {
+            int biome = world_biome(x, z);
+            c->cold = biome == BIOME_COLD;
+            c->dry = biome == BIOME_DESERT;
+        }
         c->x = x; c->z = z;
         c->top = Chunks_HighestBlock(x, z);
         while (is_water(Chunks_GetBlock(x, c->top + 1, z))) c->top++;
+        /* Nothing falls in a desert, as if there were a roof over it       */
+        if (c->dry) c->top = WORLD_Y_MAX;
         c->valid = 1;
     }
 }

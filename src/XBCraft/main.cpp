@@ -50,8 +50,16 @@
 #include "shape.h"
 #include "water.h"
 #include "grow.h"
+#include "fire.h"
+#include "map.h"
+#include "upgrade.h"
 #include "chest.h"
+#include "slot.h"
+#include "smelt.h"
 #include "weather.h"
+#include "ruins.h"
+#include "sonar.h"
+#include "ambient.h"
 
 /* =========================================================================
    Loading screen -- shown while heavy assets load.
@@ -239,7 +247,7 @@ typedef enum
 {
     STATE_TITLE = 0,
     STATE_MAIN_MENU,
-    STATE_MODESELECT,
+    STATE_WORLDS,       /* save slots, and the setup of a new world        */
     STATE_SETTINGS,
     STATE_HELP,
     STATE_LOADING,
@@ -247,6 +255,7 @@ typedef enum
     STATE_PAUSED,
     STATE_INVENTORY,    /* survival inventory and crafting                 */
     STATE_CHEST,        /* chest next to the inventory                     */
+    STATE_FURNACE,      /* the same for a furnace                          */
     STATE_DEAD,         /* survival death screen                           */
     STATE_GUIDE,        /* recipe guide, opened from the help screen       */
     STATE_SHUTDOWN
@@ -368,7 +377,14 @@ static void FadeDraw(void)
 ========================================================================= */
 
 #define PLAYER_HEIGHT  1.625f
-#define EYE_OFFSET     0.2f    /* eye is slightly below head top */
+/* The eyes are EYE_HEIGHT above the feet, or lower under something solid: see
+   UpdateEye().  s_eye_up is from s_player.y.                               */
+#define EYE_HEIGHT     1.5f
+#define EYE_UP         (EYE_HEIGHT - FEET_BELOW)
+#define EYE_ROOM       0.2f    /* to a ceiling, so as not to look through it */
+#define EYE_RISE       4.0f    /* blocks per second, back up                */
+#define EYE_OFFSET     (-s_eye_up)
+static float s_eye_up = 0.25f;
 #define REACH_DIST     8.0f
 #define SURVIVAL_REACH 5.0f
 #define MOB_REACH      4.0f    /* reach for hitting mobs            */
@@ -465,6 +481,8 @@ typedef struct {
 static Player s_player;
 static DWORD  s_last_tick = 0;
 static float  s_day_time = 0.80f;   /* 0 = noon, 0.5 = midnight    */
+static int    s_days = 1;           /* since the world began               */
+static float  s_played = 0.0f;      /* seconds in this world               */
 static float  s_commit_timer = 0.0f;
 static int    s_autosave = 0;       /* 1 = writing out edited chunks */
 
@@ -483,6 +501,13 @@ static float  s_swing = 0.0f;
 #define ATTACK_SECONDS 0.45f        /* time between hits                   */
 #define ATTACK_SWING   0.22f
 #define BOW_SECONDS    0.7f
+#define STRIKE_SECONDS 0.9f
+
+/* How far knockers hear things, in blocks */
+#define NOISE_STEP     6.0f
+#define NOISE_DIG      13.0f
+#define NOISE_BREAK    16.0f
+#define NOISE_PLACE    11.0f
 #define SAFE_SECONDS   0.5f         /* no second blow for this long        */
 #define FLASH_SECONDS  0.4f
 static int    s_target_mob = -1;    /* mob under the crosshair, or -1      */
@@ -510,6 +535,7 @@ static float  s_drown = 0.0f;
 static int    s_in_water = 0;       /* body, used for movement             */
 static int    s_eye_water = 0;      /* eyes, used for the view             */
 static float  s_bow_wait = 0.0f;
+static float  s_burn_wait = 0.0f;
 
 /* Runtime feature toggles -- adjusted via settings menu                  */
 int g_show_plants = 1;
@@ -541,6 +567,27 @@ static void DrawWireframe(Player* p)
     if (!p->hit) return;
     make_cube_wireframe(tmp,
         (float)p->hx, (float)p->hy, (float)p->hz, 0.505f);
+    i = Chunks_GetBlock(p->hx, p->hy, p->hz);
+    if (i >= HOME_FIRST && is_shape(i))
+    {
+        /* Fit the box around slabs, rugs, and furniture                    */
+        ShapeBox box[SHAPE_MAX];
+        float    at[3], lo, hi;
+        int      n = Shape_Boxes(i, 0, box), a, k;
+        at[0] = (float)p->hx; at[1] = (float)p->hy; at[2] = (float)p->hz;
+        for (a = 0; a < 3; a++)
+        {
+            lo = 16.0f; hi = 0.0f;
+            for (k = 0; k < n; k++)
+            {
+                if (box[k].lo[a] < lo) lo = box[k].lo[a];
+                if (box[k].hi[a] > hi) hi = box[k].hi[a];
+            }
+            for (k = 0; k < 24; k++)
+                tmp[k * 3 + a] = at[a] - 0.5f + (tmp[k * 3 + a] > at[a] ?
+                    hi / 16.0f + 0.005f : lo / 16.0f - 0.005f);
+        }
+    }
     if (is_plant(Chunks_GetBlock(p->hx, p->hy, p->hz)))
         for (i = 0; i < 24; i++)
         {
@@ -588,6 +635,124 @@ static int SolidAt(int x, int y, int z)
    Returns HIT_FLOOR or HIT_CEILING bits.                              */
 #define HIT_FLOOR    1
 #define HIT_CEILING  2
+
+/* As SolidAt(), for whole blocks only                                      */
+static int CubeAt(int x, int y, int z)
+{
+    int w = WorldBlock(x, y, z);
+    return is_obstacle(w) && !is_partial(w);
+}
+
+/* Slabs, stairs, chairs, and shutters.  The player is a box 0.5 wide and 1.5
+   high here, as in Collide(), and walks up half a block without a jump.    */
+#define STEP_HEIGHT  0.5625f
+#define STEP_RATE    7.0f           /* blocks per second, for a smooth view */
+#define BODY_HALF    0.25f
+#define HEAD_ABOVE   0.25f
+
+/* 1 if a player at this place would be inside one of those blocks          */
+static int InParts(float x, float y, float z)
+{
+    const float e = 0.001f;
+    ShapeBox box[SHAPE_MAX];
+    int cx, cy, cz, i, n, w;
+    for (cy = FastRound(y - FEET_BELOW); cy <= FastRound(y + HEAD_ABOVE); cy++)
+        for (cx = FastRound(x - BODY_HALF); cx <= FastRound(x + BODY_HALF); cx++)
+            for (cz = FastRound(z - BODY_HALF); cz <= FastRound(z + BODY_HALF); cz++)
+            {
+                w = WorldBlock(cx, cy, cz);
+                if (!is_partial(w)) continue;
+                n = Shape_Solid(w, box);
+                for (i = 0; i < n; i++)
+                    if (x + BODY_HALF > (float)cx - 0.5f + box[i].lo[0] / 16.f + e &&
+                        x - BODY_HALF < (float)cx - 0.5f + box[i].hi[0] / 16.f - e &&
+                        z + BODY_HALF > (float)cz - 0.5f + box[i].lo[2] / 16.f + e &&
+                        z - BODY_HALF < (float)cz - 0.5f + box[i].hi[2] / 16.f - e &&
+                        y + HEAD_ABOVE > (float)cy - 0.5f + box[i].lo[1] / 16.f + e &&
+                        y - FEET_BELOW < (float)cy - 0.5f + box[i].hi[1] / 16.f - e) return 1;
+            }
+    return 0;
+}
+
+static int CollideParts(float* x, float* y, float* z, float vy, float dt)
+{
+    const float half = BODY_HALF, above = HEAD_ABOVE, e = 0.0005f;
+    ShapeBox box[SHAPE_MAX];
+    int   result = 0, cx, cy, cz, i, n, w;
+    int   x0 = FastRound(*x - half), x1 = FastRound(*x + half);
+    int   y0 = FastRound(*y - FEET_BELOW), y1 = FastRound(*y + above);
+    int   z0 = FastRound(*z - half), z1 = FastRound(*z + half);
+
+    for (cy = y0; cy <= y1; cy++)
+        for (cx = x0; cx <= x1; cx++)
+            for (cz = z0; cz <= z1; cz++)
+            {
+                w = WorldBlock(cx, cy, cz);
+                if (!is_partial(w)) continue;
+                n = Shape_Solid(w, box);
+                for (i = 0; i < n; i++)
+                {
+                    float lx = (float)cx - 0.5f + box[i].lo[0] / 16.f, hx = (float)cx - 0.5f + box[i].hi[0] / 16.f;
+                    float ly = (float)cy - 0.5f + box[i].lo[1] / 16.f, hy = (float)cy - 0.5f + box[i].hi[1] / 16.f;
+                    float lz = (float)cz - 0.5f + box[i].lo[2] / 16.f, hz = (float)cz - 0.5f + box[i].hi[2] / 16.f;
+                    float feet = *y - FEET_BELOW, up, a, b, c, d;
+                    if (*x + half <= lx + e || *x - half >= hx - e ||
+                        *z + half <= lz + e || *z - half >= hz - e ||
+                        *y + above <= ly + e || feet >= hy - e) continue;
+                    up = hy - feet;
+                    if (up <= STEP_HEIGHT && vy <= 0.f &&
+                        !CubeAt(FastRound(*x), FastRound(*y + above + up - e), FastRound(*z)))
+                    {
+                        /* Something taller stands on it, such as the high
+                           half of stairs.  That one is the wall            */
+                        if (up >= 0.13f && InParts(*x, *y + up, *z)) continue;
+                        /* Land on it at once, or climb in a few frames     */
+                        *y += (up < 0.13f || up < STEP_RATE * dt) ? up : STEP_RATE * dt;
+                        result |= HIT_FLOOR;
+                        continue;
+                    }
+                    if (vy > 0.f && *y + above - ly < 0.3f)
+                    {
+                        *y = ly - above;
+                        result |= HIT_CEILING;
+                        continue;
+                    }
+                    /* Out through the nearest side */
+                    a = *x + half - lx; b = hx - (*x - half);
+                    c = *z + half - lz; d = hz - (*z - half);
+                    if (a <= b && a <= c && a <= d) *x -= a;
+                    else if (b <= c && b <= d) *x += b;
+                    else if (c <= d) *z -= c;
+                    else *z += d;
+                }
+            }
+    return result;
+}
+
+/* The body is not as tall as the view is high, which keeps low passages easy
+   to walk through.  So look for a ceiling here.                            */
+static void UpdateEye(float dt)
+{
+    float want = EYE_UP, low;
+    int   top = FastRound(s_player.y + EYE_UP + EYE_ROOM);
+    int   y, x, z, hit = 0;
+
+    for (y = FastRound(s_player.y) + 1; y <= top && !hit; y++)
+        for (x = FastRound(s_player.x - 0.2f); x <= FastRound(s_player.x + 0.2f); x++)
+            for (z = FastRound(s_player.z - 0.2f); z <= FastRound(s_player.z + 0.2f); z++)
+                if (is_obstacle(WorldBlock(x, y, z)) && !hit)
+                {
+                    hit = 1;
+                    low = (float)y - 0.5f - EYE_ROOM - s_player.y;
+                    if (low < want) want = low;
+                }
+    if (want < -0.2f) want = -0.2f;
+    if (want < s_eye_up) s_eye_up = want;
+    else if (s_eye_up + EYE_RISE * dt < want) s_eye_up += EYE_RISE * dt;
+    else s_eye_up = want;
+}
+
+/* Whole blocks */
 static int Collide(float* x, float* y, float* z)
 {
     int   result = 0;
@@ -602,18 +767,18 @@ static int Collide(float* x, float* y, float* z)
 
     for (dy = 0; dy < 2; dy++)
     {
-        if (px < -pad && SolidAt(nx - 1, ny - dy, nz)) *x = (float)nx - pad;
-        if (px > pad && SolidAt(nx + 1, ny - dy, nz))  *x = (float)nx + pad;
-        if (py < -pad && SolidAt(nx, ny - dy - 1, nz))
+        if (px < -pad && CubeAt(nx - 1, ny - dy, nz)) *x = (float)nx - pad;
+        if (px > pad && CubeAt(nx + 1, ny - dy, nz))  *x = (float)nx + pad;
+        if (py < -pad && CubeAt(nx, ny - dy - 1, nz))
         {
             *y = (float)ny - pad; result |= HIT_FLOOR;
         }
-        if (py > pad && SolidAt(nx, ny - dy + 1, nz))
+        if (py > pad && CubeAt(nx, ny - dy + 1, nz))
         {
             *y = (float)ny + pad; result |= HIT_CEILING;
         }
-        if (pz < -pad && SolidAt(nx, ny - dy, nz - 1)) *z = (float)nz - pad;
-        if (pz > pad && SolidAt(nx, ny - dy, nz + 1))  *z = (float)nz + pad;
+        if (pz < -pad && CubeAt(nx, ny - dy, nz - 1)) *z = (float)nz - pad;
+        if (pz > pad && CubeAt(nx, ny - dy, nz + 1))  *z = (float)nz + pad;
     }
     return result;
 }
@@ -658,12 +823,12 @@ static int RayShape(const float* o, const float* d, const int* cell, int w, floa
     float    lo[3], hi[3], t;
     int      joins = 0, n, i, k;
 
-    if (w == FENCE)
+    if (w == FENCE || w == TABLE)
     {
-        if (Shape_Joins(WorldBlock(cell[0] - 1, cell[1], cell[2]))) joins |= 1;
-        if (Shape_Joins(WorldBlock(cell[0] + 1, cell[1], cell[2]))) joins |= 2;
-        if (Shape_Joins(WorldBlock(cell[0], cell[1], cell[2] - 1))) joins |= 4;
-        if (Shape_Joins(WorldBlock(cell[0], cell[1], cell[2] + 1))) joins |= 8;
+        if (Shape_Links(w, WorldBlock(cell[0] - 1, cell[1], cell[2]))) joins |= 1;
+        if (Shape_Links(w, WorldBlock(cell[0] + 1, cell[1], cell[2]))) joins |= 2;
+        if (Shape_Links(w, WorldBlock(cell[0], cell[1], cell[2] - 1))) joins |= 4;
+        if (Shape_Links(w, WorldBlock(cell[0], cell[1], cell[2] + 1))) joins |= 8;
     }
     n = Shape_Boxes(w, joins, box);
     for (i = 0; i < n; i++)
@@ -821,8 +986,8 @@ static int CanBreak(int x, int y, int z)
 /* Torches hold on to the block below or to any wall beside them        */
 static int TorchHolds(int x, int y, int z)
 {
-    return SolidAt(x, y - 1, z) || SolidAt(x - 1, y, z) ||
-        SolidAt(x + 1, y, z) || SolidAt(x, y, z - 1) || SolidAt(x, y, z + 1);
+    return CubeAt(x, y - 1, z) || CubeAt(x - 1, y, z) ||
+        CubeAt(x + 1, y, z) || CubeAt(x, y, z - 1) || CubeAt(x, y, z + 1);
 }
 
 static void  OpenInventory(int tab);
@@ -869,10 +1034,15 @@ static int EditBlock(int x, int y, int z, int w)
     return 1;
 }
 
+/* Things that hang from the block above, or from more of themselves         */
+static int Hangs(int w) { return w == VINES || w == CHAIN; }
+
 /* Things that fall off when the block under them goes */
 static int NeedsGround(int w)
 {
-    return (is_plant(w) && w != TORCH) || w == BEDROLL ||
+    return (is_plant(w) && w != TORCH && !Hangs(w)) || w == BEDROLL || w == LANTERN ||
+        (w >= RUG && w < RUG + 4) || is_campfire(w) ||
+        w == TABLE || (w >= CHAIR && w < CHAIR + 4) || w == CACTUS ||
         (is_door(w) && !(w & DOOR_UPPER));
 }
 
@@ -880,6 +1050,7 @@ static int NeedsGround(int w)
    are.  Returns the number of items that were lost to a full inventory.   */
 static int TakeBlock(int x, int y, int z, int w)
 {
+    if (is_campfire(w)) Fire_Removed(x, y, z);
     EditBlock(x, y, z, EMPTY);
     if (is_door(w))
     {
@@ -889,22 +1060,48 @@ static int TakeBlock(int x, int y, int z, int w)
     return Collect(x, y, z, w);
 }
 
+#define TOO_MANY_CHESTS "Too many full chests. Empty one first"
+
+/* A chest in a ruin gets its contents the first time that someone touches
+   it, and is an ordinary chest from then on                               */
+static int FillLoot(int x, int y, int z)
+{
+    ItemStack* slots = Chest_Open(x, y, z);
+    if (!slots) return 0;
+    Ruin_Loot(x, y, z, s_world_seed, slots, CHEST_SLOTS);
+    if (EditBlock(x, y, z, CHEST)) return 1;
+    memset(slots, 0, CHEST_SLOTS * sizeof(ItemStack));
+    return 0;
+}
+
 /* Remove a block, plus whatever needed it */
 static void BreakBlock(int x, int y, int z)
 {
     int w = Chunks_GetBlock(x, y, z);
-    int above, base = y, top = y, lost;
+    int above, base = y, top = y, lost, i;
 
-    if (w == CHEST && !Chest_IsEmpty(x, y, z))
+    if (w == CHEST_LOOT && g_game_mode == MODE_SURVIVAL)
+    {
+        /* With no room to keep the contents, leave the chest as it is      */
+        if (!FillLoot(x, y, z)) { Hud_Message(TOO_MANY_CHESTS); return; }
+        w = CHEST;
+    }
+    if (block_kind(w) == CHEST && !Chest_IsEmpty(x, y, z))
     {
         Hud_Message("Empty the chest first");
         return;
     }
+    if (block_kind(w) == FURNACE && !Smelt_IsEmpty(x, y, z))
+    {
+        Hud_Message("Empty the furnace first");
+        return;
+    }
     if (is_door(w)) { if (w & DOOR_UPPER) base = y - 1; else top = y + 1; }
     Sound_Break(w);
+    Mob_Noise((float)x, (float)y, (float)z, NOISE_BREAK);
     lost = TakeBlock(x, y, z, w);
     if (Chunks_GetBlock(x, y, z) == w) return;      /* could not be stored */
-    if (w == WOOD) Grow_TrunkCut(x, y, z);
+    if (is_log(w)) Grow_TrunkCut(x, y, z);
     if (g_game_mode == MODE_SURVIVAL)
     {
         if (!is_plant(w) && Surv_WearHeld())
@@ -915,9 +1112,46 @@ static void BreakBlock(int x, int y, int z)
         Surv_Exhaust(0.02f);
     }
     if (!is_plant(w)) { lost += DropTorches(x, base, z); if (top != base) lost += DropTorches(x, top, z); }
-    above = Chunks_GetBlock(x, top + 1, z);
-    if (NeedsGround(above) && !is_plant(w)) lost += TakeBlock(x, top + 1, z, above);
+    /* A table falls with the floor, and then whatever stood on the table   */
+    for (i = 0; i < 4 && !is_plant(w); i++)
+    {
+        above = Chunks_GetBlock(x, top + 1, z);
+        if (!NeedsGround(above)) break;
+        lost += TakeBlock(x, top + 1, z, above);
+        if (!is_obstacle(above)) break;
+        top++;
+    }
+    /* All of the bamboo above the cut                                      */
+    for (i = top + 1; i < WORLD_Y_MAX && Chunks_GetBlock(x, i, z) == BAMBOO; i++)
+        lost += TakeBlock(x, i, z, BAMBOO);
+    for (i = base - 1; i > 0 && Hangs(Chunks_GetBlock(x, i, z)); i--)
+        lost += TakeBlock(x, i, z, Chunks_GetBlock(x, i, z));
+    if (Chunks_GetBlock(x, i, z) == LANTERN_HANGING)
+        lost += TakeBlock(x, i, z, LANTERN_HANGING);
     if (lost) Hud_Message("Inventory full");
+}
+
+/* The side of the cell that the player looks at: 0 is -X, 1 is +X, 2 is -Z,
+   and 3 is +Z                                                              */
+static int FacingSide(void)
+{
+    float dx = sinf(s_player.rx), dz = -cosf(s_player.rx);
+    if (fabsf(dx) > fabsf(dz)) return dx > 0.f;
+    return dz > 0.f ? 3 : 2;
+}
+
+/* A second slab on top of the first makes a whole block                    */
+static int StackSlab(int id)
+{
+    int x = s_player.hx, y = s_player.hy, z = s_player.hz;
+    if (!is_slab(id) || Chunks_GetBlock(x, y, z) != id || s_player.fy != y + 1) return 0;
+    if (Mob_InCell(x, y, z) || (fabsf(s_player.x - (float)x) < 0.75f &&
+        fabsf(s_player.z - (float)z) < 0.75f && s_player.y - FEET_BELOW < (float)y + 0.5f &&
+        s_player.y > (float)y - 0.5f)) return 0;
+    if (!EditBlock(x, y, z, material_block(block_material(id)))) return 0;
+    Sound_Place(id);
+    Mob_Noise((float)x, (float)y, (float)z, NOISE_PLACE);
+    return 1;
 }
 
 /* Returns 1 if the block was placed */
@@ -930,20 +1164,42 @@ static int PlaceBlock(int x, int y, int z, int id)
     int px = FastRound(s_player.x), py = FastRound(s_player.y);
     int pz = FastRound(s_player.z);
 
+    if (StackSlab(id)) return 1;
     if (y <= WORLD_Y_MIN || y >= WORLD_Y_MAX) return 0;
     if (w == EMPTY) return 0;
     if (there != EMPTY && !is_water(there) &&
-        (!is_plant(there) || there == TORCH || is_crop(there) || there == SAPLING)) return 0;
+        (!is_plant(there) || there == TORCH || is_crop(there) || is_sapling(there) ||
+            there == BERRY_BUSH || there == BERRY_BARE || there == BAMBOO ||
+            there == CHAIN || is_pot(there))) return 0;
     if (is_water(there) && is_plant(w)) return 0;
     /* The player fills the cell at eye height and the one below it         */
     if (is_obstacle(w) && x == px && z == pz && (y == py || y == py - 1)) return 0;
     if (is_obstacle(w) && Mob_InCell(x, y, z)) return 0;
     if (w == TORCH) { if (!TorchHolds(x, y, z)) return 0; }
-    else if (is_crop(w) || w == SAPLING)
+    else if (is_crop(w) || is_sapling(w))
     {
-        if (below != GRASS && below != DIRT) { Hud_Message("Plant it on dirt or grass"); return 0; }
+        if (!is_soil(below) && !(below == SNOW && w == PINE_SAPLING)) { Hud_Message("Plant it on dirt or grass"); return 0; }
     }
-    else if (NeedsGround(w) && !SolidAt(x, y - 1, z)) return 0;
+    else if (w == CACTUS)
+    {
+        if (below != SAND && below != CACTUS) { Hud_Message("Plant it on sand"); return 0; }
+    }
+    else if (w == BAMBOO)
+    {
+        if (below != BAMBOO && !is_soil(below)) { Hud_Message("Plant it on dirt or grass"); return 0; }
+    }
+    else if (Hangs(w))
+    {
+        int over = WorldBlock(x, y + 1, z);
+        if (over != w && !is_obstacle(over)) { Hud_Message("They need something to hang from"); return 0; }
+    }
+    else if (is_lily(w)) return 0;              /* see PlaceLily()          */
+    else if (w == LANTERN && !CubeAt(x, y - 1, z))
+    {
+        if (!SolidAt(x, y + 1, z) && WorldBlock(x, y + 1, z) != CHAIN) return 0;
+        w = LANTERN_HANGING;
+    }
+    else if (NeedsGround(w) && !CubeAt(x, y - 1, z)) return 0;
     if (w == DOOR)
     {
         int over = WorldBlock(x, y + 1, z);
@@ -953,9 +1209,42 @@ static int PlaceBlock(int x, int y, int z, int id)
         EditBlock(x, y + 1, z, w | DOOR_UPPER);
     }
     if (w == GATE && facing_x) w |= GATE_ALONG_Z;
-    if (!EditBlock(x, y, z, w)) return 0;
-    if (is_plant(w) && w != TORCH) Sound_Play(SND_PLANT);
+    if (w == CHAIR || is_stairs(w)) w += FacingSide();
+    /* The front of these looks at the player                               */
+    if (w == FURNACE || w == CHEST || w == STONE_FACE || w == WOKEN_FACE) w = block_turned(w, FacingSide() ^ 1);
+    if (w == CAMPFIRE)
+    {
+        w = CAMPFIRE_OUT;
+        if (g_game_mode == MODE_SURVIVAL) Hud_Message("Light it with a torch");
+    }
+    if (w == SHUTTER)
+    {
+        /* Against the wall that was clicked                                */
+        int dx = s_player.hx - x, dz = s_player.hz - z;
+        w += dx < 0 ? 0 : dx > 0 ? 1 : dz < 0 ? 2 : dz > 0 ? 3 : FacingSide();
+    }
+    if (w == COBWEB)
+    {
+        /* On the wall that was clicked, or else on any                     */
+        static const signed char out[4][2] = { { -1, 0 }, { 1, 0 }, { 0, -1 }, { 0, 1 } };
+        int side = 0, k;
+        for (k = 0; k < 4; k++)
+            if (s_player.hx == x + out[k][0] && s_player.hz == z + out[k][1] && s_player.hy == y) break;
+        if (k < 4) side = k;
+        else
+            for (side = 0; side < 4 && !CubeAt(x + out[side][0], y, z + out[side][1]); side++) {}
+        if (side == 4) { Hud_Message("It needs a wall"); return 0; }
+        w += side;
+    }
+    if (!EditBlock(x, y, z, w))
+    {
+        if (w >= BLOCK_WIDE) Hud_Message("Too many kinds of blocks here");
+        return 0;
+    }
+    if (w == CAMPFIRE_OUT) Fire_Placed(x, y, z);
+    if (is_plant(w) && w != TORCH && w != CHAIN && !is_pot(w)) Sound_Play(SND_PLANT);
     else Sound_Place(w);
+    Mob_Noise((float)x, (float)y, (float)z, NOISE_PLACE);
     return 1;
 }
 
@@ -979,6 +1268,139 @@ static void Toggle(int x, int y, int z, int w)
     Sound_Play((w & bit) ? SND_DOOR_CLOSE : SND_DOOR_OPEN);
 }
 
+/* Shows how long a campfire will burn                                     */
+static void FuelMessage(int x, int y, int z)
+{
+    static char buf[40];
+    int  minutes = (int)(Fire_Fuel(x, y, z) / 60.f + 0.5f);
+    char* p = buf;
+    strcpy(buf, "Fuel for about ");
+    p = buf + strlen(buf);
+    if (minutes >= 10) *p++ = (char)('0' + minutes / 10);
+    *p++ = (char)('0' + minutes % 10);
+    strcpy(p, minutes == 1 ? " minute" : " minutes");
+    Hud_Message(buf);
+}
+
+/* Put a log, coal, or other fuel from the hand on a campfire.  Returns 1 if
+   the hand holds fuel and the fire took it.                                */
+static int FeedFire(int x, int y, int z)
+{
+    int held = Surv_HeldId();
+    if (g_game_mode != MODE_SURVIVAL || Fire_FuelValue(held) <= 0.f ||
+        !Fire_Feed(x, y, z, held)) return 0;
+    Surv_UseHeldOne();
+    Sound_Play(SND_PLACE_WOOD);
+    FuelMessage(x, y, z);
+    return 1;
+}
+
+/* A bucket of water puts a campfire out                                    */
+static void Douse(int x, int y, int z)
+{
+    if (!EditBlock(x, y, z, CAMPFIRE_OUT)) return;
+    Fire_Out(x, y, z, 1);
+    Sound_Play(SND_FIRE_OUT);
+    if (g_game_mode != MODE_SURVIVAL) return;
+    Surv_UseHeldOne();
+    Surv_AddItem(ITEM_BUCKET, 1);
+}
+
+/* A torch lights a campfire, and is not used up                            */
+static void Relight(int x, int y, int z)
+{
+    int held = Surv_HeldId(), ember = Surv_CountItem(ITEM_EMBER);
+    if (!ember && Fire_Wet(x, y, z) && Fire_Fuel(x, y, z) < FIRE_DROWNS * 2.f)
+    {
+        Hud_Message("It needs more fuel to burn in the rain");
+        return;
+    }
+    if (g_game_mode == MODE_SURVIVAL && Fire_Fuel(x, y, z) < 1.f)
+    {
+        Hud_Message("It needs fuel: a log, coal, or charcoal");
+        return;
+    }
+    if (g_game_mode != MODE_SURVIVAL && Fire_Fuel(x, y, z) < FIRE_NEW) Fire_Placed(x, y, z);
+    if (g_game_mode == MODE_SURVIVAL && held != TORCH && !ember)
+    {
+        Hud_Message("Hold a torch and press RT to light it");
+        return;
+    }
+    if (!EditBlock(x, y, z, CAMPFIRE)) return;
+    Fire_Add(x, y, z);
+    Sound_Play(SND_FIRE);
+}
+
+/* Use the animal under the crosshair.  Returns 1 if it did something.      */
+static int UseMob(void)
+{
+    int held = Surv_HeldId(), made = 0, r;
+    if (s_target_mob < 0) return 0;
+    if (held == ITEM_BUCKET && g_surv.slot[g_surv.selected].count > 1 && !Surv_HasFreeSlot())
+    {
+        Hud_Message("Inventory full");
+        return 1;
+    }
+    r = Mob_Use(s_target_mob, held, &made);
+    switch (r)
+    {
+    case MOB_USE_NONE: return 0;
+    case MOB_USE_TAMED:
+        Surv_NoteTamed();
+        Hud_Message("It is yours now, and will stay here");
+        break;
+    case MOB_USE_FED:   Hud_Message("It likes you"); break;
+    case MOB_USE_READY: Hud_Message("It looks for a mate"); break;
+    case MOB_USE_FULL:  Hud_Message("It is not hungry"); return 1;
+    case MOB_USE_MANY:  Hud_Message("You have no room for more animals"); return 1;
+    case MOB_USE_WAIT:
+        Hud_Message(held == ITEM_SHEARS ? "The wool has to grow back" : "It has no milk right now");
+        return 1;
+    case MOB_USE_WOOL:
+        made = Surv_AddItem(ITEM_WOOL, made);
+        if (made) Drop_Add(ITEM_WOOL, made, s_player.x, s_player.y - 0.5f, s_player.z);
+        Sound_Play(SND_SHEAR);
+        if (Surv_WearHeld()) { Hud_Message("Your shears broke"); Sound_Play(SND_TOOL_BREAK); }
+        else Hud_Message("Wool");
+        return 1;
+    case MOB_USE_MILK:
+        Surv_UseHeldOne();
+        Surv_AddItem(ITEM_MILK, 1);
+        Hud_Message("Milk");
+        Sound_Play(SND_BUCKET);
+        return 1;
+    }
+    Surv_UseHeldOne();
+    Sound_PlayAny(SND_EAT1, 2);
+    return 1;
+}
+
+#define MORNING  0.75f              /* when the sun comes up                */
+
+/* Sleep until the morning.  Furnaces do not sleep.                         */
+static void PassNight(void)
+{
+    float slept = 0.80f - s_day_time;
+    if (slept < 0.f) slept += 1.f;
+    if (s_day_time < MORNING) s_days++;
+    s_day_time = 0.80f;
+    Smelt_Skip(slept * (float)DAY_LENGTH);
+}
+
+static void MorningMessage(void)
+{
+    static char buf[32];
+    char  digits[12];
+    char* p;
+    int   n = s_days, i = 0;
+    strcpy(buf, "Good morning. Day ");
+    p = buf + strlen(buf);
+    do { digits[i++] = (char)('0' + n % 10); n /= 10; } while (n > 0 && i < 8);
+    while (i > 0) *p++ = digits[--i];
+    *p = '\0';
+    Hud_Message(buf);
+}
+
 /* Use the block under the crosshair.  Returns 1 if it did something.       */
 static int UseBlock(void)
 {
@@ -987,17 +1409,76 @@ static int UseBlock(void)
 
     if (!s_player.hit) return 0;
     w = Chunks_GetBlock(x, y, z);
-    if (is_door(w) || is_gate(w)) { Toggle(x, y, z, w); return 1; }
-    if (g_game_mode != MODE_SURVIVAL) return 0;
-    if (w == WORKBENCH || w == FURNACE) { OpenInventory(HUD_TAB_CRAFT); return 1; }
-    if (w == CHEST)
+    if (w == CHEST_LOOT && g_game_mode == MODE_SURVIVAL)
     {
+        if (!FillLoot(x, y, z)) { Hud_Message(TOO_MANY_CHESTS); return 1; }
+        w = CHEST;
+    }
+    if (is_door(w) || is_gate(w)) { Toggle(x, y, z, w); return 1; }
+    if (is_shutter(w))
+    {
+        w = SHUTTER + ((w - SHUTTER) ^ SHUTTER_OPEN);
+        if (is_obstacle(w) && Mob_InCell(x, y, z)) return 1;
+        EditBlock(x, y, z, w);
+        Sound_Play(is_obstacle(w) ? SND_DOOR_CLOSE : SND_DOOR_OPEN);
+        return 1;
+    }
+    if (is_campfire(w))
+    {
+        int held = g_game_mode == MODE_SURVIVAL ? Surv_HeldId() : items[s_player.item];
+        if (is_burning(w) && held == ITEM_WATER_BUCKET) { Douse(x, y, z); return 1; }
+        if (FeedFire(x, y, z)) return 1;
+        if (!is_burning(w)) { Relight(x, y, z); return 1; }
+    }
+    if (g_game_mode != MODE_SURVIVAL)
+    {
+        if (block_kind(w) != FURNACE) return 0;
+        /* Just for the looks                                               */
+        EditBlock(x, y, z, furnace_lit(w, w < FURNACE_LIT));
+        Sound_Play(w < FURNACE_LIT ? SND_FIRE : SND_FIRE_OUT);
+        return 1;
+    }
+    if (w == WORKBENCH)
+    {
+        StopMining();
+        Sound_Play(SND_UI_OPEN);
+        Hud_BenchOpen();
+        s_eState = STATE_INVENTORY;
+        return 1;
+    }
+    if (block_kind(w) == FURNACE)
+    {
+        Furnace* f = Smelt_Open(x, y, z);
+        if (!f) { Hud_Message("Too many furnaces in use. Empty one first"); return 1; }
+        StopMining();
+        Sound_Play(SND_UI_OPEN);
+        Hud_FurnaceOpen(f);
+        s_eState = STATE_FURNACE;
+        return 1;
+    }
+    if (is_burning(w)) { OpenInventory(HUD_TAB_CRAFT); return 1; }
+    if (block_kind(w) == CHEST)
+    {
+        /* Opening a chest does not go unnoticed                            */
+        Mob_Wake((float)x, (float)y, (float)z);
         slots = Chest_Open(x, y, z);
-        if (!slots) { Hud_Message("Too many full chests in this world"); return 1; }
+        if (!slots) { Hud_Message(TOO_MANY_CHESTS); return 1; }
         StopMining();
         Sound_Play(SND_CHEST_OPEN);
         Hud_ChestOpen(slots);
         s_eState = STATE_CHEST;
+        return 1;
+    }
+    if (w == BERRY_BUSH)
+    {
+        int n = 2 + (int)(GetTickCount() % 3);
+        int left = Surv_AddItem(ITEM_BERRIES, n);
+        if (left == n) { Hud_Message("Inventory full"); return 1; }
+        EditBlock(x, y, z, BERRY_BARE);
+        /* What does not fit falls to the ground                            */
+        if (left) Drop_Add(ITEM_BERRIES, left, (float)x, (float)y - 0.3f, (float)z);
+        Hud_Message(left ? "Inventory full" : "Berries");
+        Sound_Play(SND_PLANT);
         return 1;
     }
     if (w == BEDROLL)
@@ -1010,15 +1491,89 @@ static int UseBlock(void)
             Hud_Message("You cannot sleep with enemies nearby");
         else
         {
-            s_day_time = 0.80f;
+            PassNight();
             Weather_Clear();
             Mob_ClearHostile();
             Sound_Play(SND_SLEEP);
-            Hud_Message("Good morning");
+            MorningMessage();
         }
         return 1;
     }
     return 0;
+}
+
+/* Lily pads go on still water, which the crosshair looks through          */
+static int PlaceLily(void)
+{
+    float o[3], d[3], t;
+    int   x, y, z, w;
+    LookRay(&s_player, s_player.rx, s_player.ry, o, d);
+    for (t = 0.f; t < SURVIVAL_REACH; t += 0.1f)
+    {
+        x = FastFloor(o[0] + d[0] * t + 0.5f);
+        y = FastFloor(o[1] + d[1] * t + 0.5f);
+        z = FastFloor(o[2] + d[2] * t + 0.5f);
+        w = WorldBlock(x, y, z);
+        if (w == WATER && WorldBlock(x, y + 1, z) == EMPTY)
+        {
+            if (!EditBlock(x, y + 1, z, LILY)) return 0;
+            Sound_Play(SND_PLANT);
+            return 1;
+        }
+        if (is_obstacle(w)) break;
+    }
+    Hud_Message("Put it on still water");
+    return 0;
+}
+
+/* A journal page shows the way to the closest ruin that is not right here   */
+static void ReadPage(void)
+{
+    static const char* const where[9] = { "", "a mineshaft", "a shrine", "a sanctuary", "",
+        "a tower", "an old camp", "a desert temple", "a marsh village" };
+    static char buf[56];
+    int x, z, type = Ruin_Nearest(FastRound(s_player.x), FastRound(s_player.z),
+        world_ruin_seed(), 48, &x, &z);
+    if (!type) { Hud_Message("You cannot make sense of it here"); return; }
+    g_surv.marked = 1;
+    g_surv.mark_x = x;
+    g_surv.mark_z = z;
+    strcpy(buf, "The page tells of ");
+    strcat(buf, where[type]);
+    Hud_Message(buf);
+    Sound_Play(SND_GOAL);
+    Surv_UseHeldOne();
+}
+
+/* Cactus spines, and the chime of the deep bell                            */
+static float s_sting_wait = 0.0f, s_bell_wait = 0.0f;
+static void Hazards(float dt)
+{
+    int x, y, z;
+    s_sting_wait -= dt;
+    s_bell_wait -= dt;
+    if (s_sting_wait <= 0.f)
+    {
+        for (y = FastRound(s_player.y - FEET_BELOW - 0.1f); y <= FastRound(s_player.y + 0.25f); y++)
+            for (x = FastRound(s_player.x - 0.3f); x <= FastRound(s_player.x + 0.3f); x++)
+                for (z = FastRound(s_player.z - 0.3f); z <= FastRound(s_player.z + 0.3f); z++)
+                    if (s_sting_wait <= 0.f && WorldBlock(x, y, z) == CACTUS &&
+                        fabsf(s_player.x - (float)x) < 0.72f && fabsf(s_player.z - (float)z) < 0.72f)
+                    {
+                        s_sting_wait = 0.8f;
+                        Surv_Damage(1);
+                    }
+    }
+    if (s_bell_wait <= 0.f)
+    {
+        s_bell_wait = 0.5f;
+        if (Surv_CountItem(ITEM_BELL) &&
+            Mob_EnemyNear(s_player.x, s_player.y, s_player.z, 12.f))
+        {
+            s_bell_wait = 9.f;
+            Sound_Play(SND_ECHO_IRON);
+        }
+    }
 }
 
 /* Fill an empty bucket from still water, or pour a full one                */
@@ -1067,6 +1622,40 @@ static int UseBucket(int id)
     return 1;
 }
 
+/* Bone meal: one stage for a crop, and a tree from a sapling               */
+static int Fertilize(void)
+{
+    int x = s_player.hx, y = s_player.hy, z = s_player.hz, w;
+    if (!s_player.hit) return 0;
+    w = Chunks_GetBlock(x, y, z);
+    if (is_crop(w) && w != crop_ripe(w)) Chunks_SetBlock(x, y, z, w + 1);
+    else if (w == BERRY_BARE) Chunks_SetBlock(x, y, z, BERRY_BUSH);
+    else if (!is_sapling(w)) return 0;
+    else if (!Grow_Tree(x, y, z)) { Hud_Message("There is no room for a tree"); return 1; }
+    Surv_UseHeldOne();
+    Sound_Play(SND_PLANT);
+    return 1;
+}
+
+static void Strike(void)
+{
+    int in[3];
+    if (s_bow_wait > 0.f || !s_player.hit) return;
+    if (!SolidAt(s_player.hx, s_player.hy, s_player.hz)) return;
+    s_bow_wait = STRIKE_SECONDS;
+    s_attack_wait = ATTACK_SECONDS;         /* swing                       */
+    in[0] = s_player.hx - s_player.fx;
+    in[1] = s_player.hy - s_player.fy;
+    in[2] = s_player.hz - s_player.fz;
+    Sonar_Strike(s_player.hx, s_player.hy, s_player.hz, in);
+    Mob_Strike((float)s_player.hx, (float)s_player.hy, (float)s_player.hz);
+    if (Surv_WearHeld())
+    {
+        Hud_Message("Your hammer broke");
+        Sound_Play(SND_TOOL_BREAK);
+    }
+}
+
 static void FireBow(void)
 {
     float o[3], d[3];
@@ -1096,7 +1685,7 @@ static int NearbyStations(void)
             {
                 w = Chunks_GetBlock(x, y, z);
                 if (w == WORKBENCH) found |= STATION_WORKBENCH;
-                if (w == FURNACE)   found |= STATION_FURNACE;
+                if (is_burning(w))  found |= STATION_FIRE;
             }
     return found;
 }
@@ -1151,7 +1740,8 @@ static int UpdateAttack(WORD btns, float dt)
     if (s_attack_wait > 0.0f) return 1;
     s_attack_wait = ATTACK_SECONDS;
     Sound_PlayAny(SND_HIT1, 2);
-    Mob_Hit(s_target_mob, survival ? Surv_AttackDamage(Surv_HeldId()) : 20,
+    Mob_Hit(s_target_mob, !survival ? 20 : Mob_IsSentinel(s_target_mob) ?
+        Surv_StoneDamage(Surv_HeldId()) : Surv_AttackDamage(Surv_HeldId()),
         sinf(s_player.rx), -cosf(s_player.rx));
     if (survival)
     {
@@ -1178,6 +1768,7 @@ static void UpdateMobs(float dt, float daylight)
     p.eye = FEET_BELOW - EYE_OFFSET;
     p.rx = s_player.rx;
     p.prey = (g_game_mode == MODE_SURVIVAL && g_surv.health > 0);
+    p.lure = p.prey && Mob_Food(Surv_HeldId());
     Mob_Update(dt, &p, daylight, &blow);
 
     s_safe -= dt;
@@ -1186,7 +1777,7 @@ static void UpdateMobs(float dt, float daylight)
     if (blow.damage && s_safe <= 0.0f)
     {
         s_safe = SAFE_SECONDS;
-        Surv_Damage(blow.damage);
+        if (Surv_Struck(blow.damage)) { Hud_Message("Your armor broke"); Sound_Play(SND_TOOL_BREAK); }
         len = sqrtf(blow.push_x * blow.push_x + blow.push_z * blow.push_z);
         if (len > 0.001f)
         {
@@ -1213,6 +1804,7 @@ static void UpdateCreativeActions(WORD pressed)
     {
         int id = items[s_player.item];
         if (id == ITEM_BUCKET || id == ITEM_WATER_BUCKET) UseBucket(id);
+        else if (id == LILY) PlaceLily();
         else if (s_player.hit) PlaceBlock(s_player.fx, s_player.fy, s_player.fz, items[s_player.item]);
     }
     if (pressed & CRAFT_BTN_ITEM_NEXT) s_player.item = (s_player.item + 1) % item_count;
@@ -1262,6 +1854,7 @@ static void UpdateSurvivalActions(WORD btns, WORD pressed, float dt)
             {
                 s_dig_wait = DIG_SECONDS;
                 Sound_Dig(w);
+                Mob_Noise(s_player.x, s_player.y - FEET_BELOW, s_player.z, NOISE_DIG);
             }
             s_swing += dt * 14.f;
             if (s_mine_time >= need)
@@ -1283,16 +1876,34 @@ static void UpdateSurvivalActions(WORD btns, WORD pressed, float dt)
     if (pressed & CRAFT_BTN_PLACE)
     {
         int held = Surv_HeldId();
-        if (UseBlock()) return;
+        if (UseMob() || UseBlock()) return;
         if ((held == ITEM_BUCKET || held == ITEM_WATER_BUCKET) && UseBucket(held)) return;
-        if (held == ITEM_BOW) FireBow();
-        else if (held == ITEM_BANDAGE)
+        if (held == ITEM_KNUCKLE && Fertilize()) return;
+        if (Surv_ArmorSlot(held) >= 0)
         {
-            if (Surv_Heal(8)) { Surv_UseHeldOne(); Sound_Play(SND_HEAL); }
+            Surv_Equip(&g_surv.slot[g_surv.selected]);
+            Hud_Message(Surv_ItemName(held));
+            Sound_Play(SND_CRAFT);
+            return;
+        }
+        if (held == LILY) { if (PlaceLily()) Surv_UseHeldOne(); return; }
+        if (held == ITEM_PAGE) { ReadPage(); return; }
+        if (held == ITEM_COMPASS) { Hud_Message("It points to your bed"); return; }
+        if (held == ITEM_BOW) FireBow();
+        else if (held == ITEM_HAMMER) Strike();
+        else if (held == ITEM_BANDAGE || held == ITEM_POULTICE)
+        {
+            if (Surv_Heal(held == ITEM_BANDAGE ? 8 : 5)) { Surv_UseHeldOne(); Sound_Play(SND_HEAL); }
             else Hud_Message("You are not hurt");
         }
-        else
-        if (Surv_FoodValue(held))
+        else if ((held == ITEM_CARROT || held == ITEM_POTATO) && s_player.hit &&
+            is_soil(WorldBlock(s_player.fx, s_player.fy - 1, s_player.fz)) &&
+            PlaceBlock(s_player.fx, s_player.fy, s_player.fz, held))
+        {
+            Surv_NotePlaced(held);
+            Surv_UseHeldOne();
+        }
+        else if (Surv_FoodValue(held))
         {
             if (Surv_Eat()) Sound_PlayAny(SND_EAT1, 2);
             else Hud_Message("Not hungry");
@@ -1325,6 +1936,71 @@ static void UpdateSurvivalActions(WORD btns, WORD pressed, float dt)
           horizon = dark navy  (0x10,0x10,0x28)
 ========================================================================= */
 
+/* 0 in the open, and 1 in a cave.  Distant parts of caves are not built (see
+   FINE_RADIUS in chunks.cpp), so darkness closes in before they are due.    */
+static float s_gloom = 0.0f;
+#define GLOOM_SECONDS  1.5f
+#define CAVE_SIGHT     30.0f
+
+static void UpdateGloom(float dt)
+{
+    int x = FastRound(s_player.x), y = FastRound(s_player.y), z = FastRound(s_player.z);
+    int sun, torch, deep;
+    Chunks_Light(x, y, z, &sun, &torch);
+    deep = sun == 0 && y + 3 < Chunks_HighestBlock(x, z);
+    s_gloom += (deep ? dt : -dt) / GLOOM_SECONDS;
+    if (s_gloom > 1.f) s_gloom = 1.f;
+    if (s_gloom < 0.f) s_gloom = 0.f;
+}
+
+/* Morning mist near lakes.  It only moves the fog closer and pales its
+   colour, so it costs no memory and next to no time.                        */
+static float s_mist = 0.0f;
+static int   s_mist_wet = 0, s_mist_tries = 0, s_mist_today = 1, s_mist_was_dawn = 0;
+#define MIST_FROM   0.72f           /* of the day: first light              */
+#define MIST_TO     0.90f
+
+static void UpdateMist(float dt)
+{
+    int   dawn = s_day_time > MIST_FROM && s_day_time < MIST_TO;
+    float want = 0.f, step = dt / 12.f, high;
+    if (dawn && !s_mist_was_dawn) s_mist_today = GetTickCount() % 5 < 3;   /* 3 of 5 mornings */
+    s_mist_was_dawn = dawn;
+    if (dawn && s_mist_today && s_gloom <= 0.f && !s_eye_water)
+    {
+        /* One column per frame: is this a place with water?                */
+        unsigned r = GetTickCount() * 2654435761u;
+        int x = FastRound(s_player.x) + (int)((r >> 8) % 49) - 24;
+        int z = FastRound(s_player.z) + (int)((r >> 20) % 49) - 24;
+        s_mist_wet += is_water(Chunks_GetBlock(x, WATER_TOP + world_base(), z)) ? 1 : 0;
+        if (++s_mist_tries >= 128) { s_mist_tries /= 2; s_mist_wet /= 2; }
+        want = s_mist_tries > 16 ? (float)s_mist_wet * 5.f / (float)s_mist_tries : 0.f;
+        if (want > 1.f) want = 1.f;
+        /* Thin on the hills */
+        high = (s_player.y - (float)(SHORE_Y + world_base()) - 4.f) / 12.f;
+        if (high > 1.f) high = 1.f;
+        if (high > 0.f) want *= 1.f - high;
+    }
+    if (s_mist < want) { s_mist += step; if (s_mist > want) s_mist = want; }
+    if (s_mist > want) { s_mist -= step; if (s_mist < want) s_mist = want; }
+}
+
+static D3DCOLOR Pale(D3DCOLOR c)
+{
+    int r = (c >> 16) & 0xFF, g = (c >> 8) & 0xFF, b = c & 0xFF;
+    int l = (r + g * 2 + b) / 4 + 12;
+    float k = s_mist * 0.6f;
+    if (l > 255) l = 255;
+    return D3DCOLOR_XRGB((BYTE)(r + (l - r) * k), (BYTE)(g + (l - g) * k), (BYTE)(b + (l - b) * k));
+}
+
+static D3DCOLOR Gloom(D3DCOLOR c)
+{
+    float k = 1.f - s_gloom;
+    return D3DCOLOR_XRGB((BYTE)(((c >> 16) & 0xFF) * k), (BYTE)(((c >> 8) & 0xFF) * k),
+        (BYTE)((c & 0xFF) * k));
+}
+
 /* Time of day, clouds, and lightning */
 static float ViewDaylight(void) { return Weather_Daylight(Daylight()); }
 
@@ -1334,7 +2010,7 @@ static D3DCOLOR SkyColor(float daylight)
     BYTE r = (BYTE)(0x87 * daylight + 0x05 * (1.f - daylight));
     BYTE g = (BYTE)(0xCE * daylight + 0x05 * (1.f - daylight));
     BYTE b = (BYTE)(0xEB * daylight + 0x18 * (1.f - daylight));
-    return Weather_SkyTint(D3DCOLOR_XRGB(r, g, b));
+    return Gloom(Pale(Weather_SkyTint(D3DCOLOR_XRGB(r, g, b))));
 }
 
 static D3DCOLOR SkyHorizon(float daylight)
@@ -1343,7 +2019,7 @@ static D3DCOLOR SkyHorizon(float daylight)
     BYTE r = (BYTE)(0xC8 * daylight + 0x10 * (1.f - daylight));
     BYTE g = (BYTE)(0xE8 * daylight + 0x10 * (1.f - daylight));
     BYTE b = (BYTE)(0xFF * daylight + 0x28 * (1.f - daylight));
-    return Weather_SkyTint(D3DCOLOR_XRGB(r, g, b));
+    return Gloom(Pale(Weather_SkyTint(D3DCOLOR_XRGB(r, g, b))));
 }
 
 /* =========================================================================
@@ -1375,14 +2051,24 @@ static void World_Draw(float daylight, float fov)
     if (s_eye_water)
         Render_SetFog(0.f, 18.f, WaterFog(daylight));
     else
-        Render_SetFog(range * (0.5f - 0.25f * wet), range * (0.85f - 0.15f * wet),
-            SkyHorizon(daylight));
+    {
+        float from = range * (0.5f - 0.25f * wet), to = range * (0.85f - 0.15f * wet);
+        from += (6.f - from) * s_mist * 0.9f;
+        to += (range * 0.5f - to) * s_mist;
+        from += (8.f - from) * s_gloom;
+        to += (CAVE_SIGHT - to) * s_gloom;
+        Render_SetFog(from, to, SkyHorizon(daylight));
+    }
     if (!s_eye_water) Sky_Draw(daylight, s_player.ry, fov);
     Chunks_Draw(s_player.x, s_player.y - EYE_OFFSET, s_player.z,
-        s_player.rx, s_player.ry, fov, daylight, g_view_distance);
+        s_player.rx, s_player.ry, fov, daylight,
+        s_gloom >= 1.f ? 1 : g_view_distance);
     Mob_Draw(daylight);
     Drop_Draw(daylight);
+    Fire_Draw();
+    if (!s_eye_water && s_gloom < 1.f) Ambient_Draw(daylight);
     Chunks_DrawWater(daylight);
+    if (!s_eye_water) Fire_DrawSmoke(daylight);
     if (!s_eye_water) Weather_Draw(daylight, s_player.rx);
 }
 
@@ -1427,6 +2113,7 @@ static void WorldSounds(int walking, float dt)
             int w = WorldBlock(x, feet, z);
             s_walked = 0.f;
             if (w != EMPTY && !is_plant(w) && !is_water(w)) Sound_Step(w);
+            Mob_Noise(s_player.x, s_player.y - FEET_BELOW, s_player.z, NOISE_STEP);
         }
     }
     else s_walked = STEP_BLOCKS * 0.6f;
@@ -1435,9 +2122,83 @@ static void WorldSounds(int walking, float dt)
     if (s_ambient_wait > 0.f) return;
     s_ambient_wait = 9.f + (float)(GetTickCount() % 17);
     Chunks_Light(x, FastRound(s_player.y), z, &sun, &torch);
+    if (sun == 0 && FastRound(s_player.y) + 4 < Chunks_HighestBlock(x, z))
+    {
+        /* Water drips somewhere in the cave */
+        Sound_PlayAt(SND_DRIP1, 2, s_player.x + (float)(GetTickCount() % 13) - 6.f,
+            s_player.y + 2.f, s_player.z + (float)(GetTickCount() % 11) - 5.f, 1.f);
+        return;
+    }
     if (sun < 13 || Weather_Strength() > 0.2f) return;
     if (Daylight() > 0.6f) Sound_PlayAny(SND_BIRD1, 2);
     else if (Daylight() < 0.3f) Sound_Play(SND_CRICKET);
+}
+
+/* One line when a third is left, and one when it is empty                    */
+static int s_last_hunger = HUNGER_MAX;
+static void HungerTips(void)
+{
+    int now = g_surv.hunger;
+    if (now < s_last_hunger)
+    {
+        if (now == HUNGER_MAX / 3) Hud_Message("You are getting hungry");
+        if (now == 0) Hud_Message("Eat something soon. You no longer heal");
+    }
+    s_last_hunger = now;
+}
+
+/* Walking against a single block for a moment leads up onto it            */
+#define CLIMB_WAIT   0.22f          /* seconds of walking against it        */
+#define CLIMB_RATE   5.5f           /* blocks per second                    */
+#define CLIMB_LIMIT  0.5f           /* seconds, then it has failed          */
+static float s_climb_wait = 0.f;
+static float s_climb = 0.f;         /* seconds left, or 0                   */
+static float s_climb_to = 0.f;      /* height of the feet at the end        */
+
+/* dx and dz are the direction of the walk, 1 long.  Returns 1 and the height
+   of the block ahead if there is room to stand on it.                      */
+static int StepAhead(float dx, float dz, float* top)
+{
+    int y = FastFloor(s_player.y - FEET_BELOW + 0.55f);     /* at the feet  */
+    int x0 = FastRound(s_player.x), z0 = FastRound(s_player.z);
+    int x = FastRound(s_player.x + dx * 0.55f), z = FastRound(s_player.z + dz * 0.55f);
+    int w;
+    /* Around a corner, the side that is in the way counts                  */
+    if (x != x0 && z != z0)
+    {
+        if (CubeAt(x, y, z0)) z = z0;
+        else if (CubeAt(x0, y, z)) x = x0;
+    }
+    if (x == x0 && z == z0) return 0;
+    w = WorldBlock(x, y, z);
+    /* Fences and doors keep people out                                     */
+    if (!CubeAt(x, y, z) || is_shape(w)) return 0;
+    if (SolidAt(x, y + 1, z) || SolidAt(x, y + 2, z) || SolidAt(x0, y + 2, z0)) return 0;
+    *top = (float)y + 0.5f;
+    return 1;
+}
+
+static void UpdateClimb(float dt, float dx, float dz, float moved, float wanted)
+{
+    float top;
+    if (s_climb > 0.f)
+    {
+        s_climb -= dt;
+        if ((!dx && !dz) || s_player.y - FEET_BELOW >= s_climb_to) s_climb = 0.f;
+        if (s_climb <= 0.f) s_climb = s_climb_wait = 0.f;
+        return;
+    }
+    if ((!dx && !dz) || !s_player.ground || s_player.flying || s_in_water || s_mining ||
+        moved > wanted * 0.5f || !StepAhead(dx, dz, &top))
+    {
+        s_climb_wait = 0.f;
+        return;
+    }
+    s_climb_wait += dt;
+    if (s_climb_wait < CLIMB_WAIT) return;
+    s_climb = CLIMB_LIMIT;
+    s_climb_to = top;
+    if (g_game_mode == MODE_SURVIVAL) Surv_Exhaust(0.02f);
 }
 
 static void Play_Update(float dt)
@@ -1445,7 +2206,7 @@ static void Play_Update(float dt)
     WORD  btns, pressed, act_btns, act_pressed;
     int   lx_raw, ly_raw, rx_raw, ry_raw;
     float lx, ly, daylight, fov, lookx, looky, look;
-    float mvx, mvy, mvz, speed, ut;
+    float mvx, mvy, mvz, speed, ut, walk_x, walk_z, from_x, from_z;
     int   sz, sx, step, estimate, i, hits, survival;
 
     PumpInput();
@@ -1566,9 +2327,19 @@ static void Play_Update(float dt)
         s_push_z *= keep;
     }
 
+    walk_x = mvx * (float)step;
+    walk_z = mvz * (float)step;
+    from_x = s_player.x;
+    from_z = s_player.z;
     for (i = 0; i < step; i++)
     {
-        if (!s_player.flying)
+        if (s_climb > 0.f && s_player.y - FEET_BELOW < s_climb_to)
+        {
+            s_player.vy = 0.f;
+            s_player.y += CLIMB_RATE * ut;
+            if (s_player.y - FEET_BELOW > s_climb_to) s_player.y = s_climb_to + FEET_BELOW;
+        }
+        else if (!s_player.flying)
         {
             s_player.vy -= ut * (s_in_water ? DY_GRAVITY * 0.35f : DY_GRAVITY);
             if (s_player.vy < -DY_MAX) s_player.vy = -DY_MAX;
@@ -1576,7 +2347,8 @@ static void Play_Update(float dt)
         s_player.x += mvx;
         s_player.y += mvy + s_player.vy * ut;
         s_player.z += mvz;
-        hits = Collide(&s_player.x, &s_player.y, &s_player.z);
+        hits = CollideParts(&s_player.x, &s_player.y, &s_player.z, s_player.vy, ut);
+        hits |= Collide(&s_player.x, &s_player.y, &s_player.z);
         if ((hits & HIT_FLOOR) && s_player.vy <= 0.f)
         {
             if (s_player.vy < -7.f && !s_player.flying) Sound_Play(SND_LAND);
@@ -1604,6 +2376,13 @@ static void Play_Update(float dt)
         s_player.y = (float)WORLD_Y_MIN + PLAYER_HEIGHT; s_player.vy = 0.f; s_player.ground = 1;
     }
 
+    {
+        /* How far the player got, along the way that the stick points      */
+        float len = sqrtf(walk_x * walk_x + walk_z * walk_z), dx = 0.f, dz = 0.f;
+        if (len > 0.0001f && (sz || sx)) { dx = walk_x / len; dz = walk_z / len; }
+        UpdateClimb(dt, dx, dz, (s_player.x - from_x) * dx + (s_player.z - from_z) * dz, len);
+    }
+    UpdateEye(dt);
     WorldSounds(sz || sx, dt);
     Breathe(dt);
     s_bow_wait -= dt;
@@ -1637,6 +2416,17 @@ static void Play_Update(float dt)
             Sound_Play(SND_HURT);
             Sound_PlayAny(SND_GASP1, 2);
         }
+        HungerTips();
+        Hazards(dt);
+        Hud_Compass(atan2f(g_surv.spawn_x - s_player.x, -(g_surv.spawn_z - s_player.z)) - s_player.rx);
+        /* Standing in a campfire */
+        s_burn_wait -= dt;
+        if (s_burn_wait <= 0.f && !Surv_CountItem(ITEM_EMBER) && is_burning(WorldBlock(FastRound(s_player.x),
+            FastFloor(s_player.y - FEET_BELOW + 0.6f), FastRound(s_player.z))))
+        {
+            s_burn_wait = 1.f;
+            Surv_Damage(1);
+        }
         s_last_health = g_surv.health;
         if (g_surv.health <= 0)
         {
@@ -1645,12 +2435,19 @@ static void Play_Update(float dt)
             s_eState = STATE_DEAD;
         }
     }
+    UpdateGloom(dt);
+    UpdateMist(dt);
+    if (s_gloom < 1.f)
+        Ambient_Update(dt, s_player.x, s_player.y - EYE_OFFSET, s_player.z, Daylight());
+    Sonar_Update(dt);
     Hud_Update(dt);
+    Map_Update(s_player.x, s_player.y - EYE_OFFSET, s_player.z, s_gloom > 0.5f);
     if (pressed & CRAFT_BTN_INFO) s_show_info = !s_show_info;
 
     /* Chunks */
     Weather_Update(dt, s_player.x, s_player.y - EYE_OFFSET, s_player.z, s_eye_water);
     Water_Update(dt);
+    Fire_Update(dt, s_player.x, s_player.y, s_player.z);
     Grow_Update(dt, s_player.x, s_player.y, s_player.z);
     Chunks_Update(s_player.x, s_player.z, g_view_distance);
 
@@ -1668,9 +2465,14 @@ static void Play_Update(float dt)
     }
     if (ChunkCache_ServiceWrites() | Stream_TakeSaveError())
         Hud_Message("Save failed. Is the disk full?");
+    if (Chunks_TakeReadError())
+        Hud_Message("Some land could not be read. Changes there are not saved.");
 
     /* Day/night */
+    if (s_day_time < MORNING && s_day_time + dt / (float)DAY_LENGTH >= MORNING) s_days++;
     s_day_time += dt / (float)DAY_LENGTH;
+    s_played += dt;
+    Smelt_Update(dt);
     if (s_day_time > 1.f) s_day_time -= 1.f;
     daylight = ViewDaylight();
 
@@ -1702,6 +2504,7 @@ static void Play_Update(float dt)
     {
         Hud_DrawMessage();
     }
+    Hud_DrawMap(s_player.x, s_player.z, s_player.rx, survival);
     if (s_show_info) Hud_DrawInfo();
     FadeDraw();
     Render_EndFrame();
@@ -1730,6 +2533,9 @@ static void SaveCurrentGameState(void)
         Surv_Save(s_world_seed);
     Mob_Save(s_world_seed);
     Chest_Save(s_world_seed);
+    Fire_Save(s_world_seed);
+    Smelt_Save(s_world_seed);
+    Slot_Save(world_biome(FastRound(s_player.x), FastRound(s_player.z)), s_days, (int)s_played);
 
     /* Chunks are queued by now, so migrated v1.1 edits can leave craft.db */
     db_commit();
@@ -1740,7 +2546,7 @@ static void SaveCurrentGameState(void)
     mb[1] = (char)s_world_gen;
     mb[2] = (char)Weather_Kind();
     mb[3] = (char)(unsigned char)(left > 255 ? 255 : left);
-    Stream_SaveFile("D:\\mode.dat", mb, 4);
+    Stream_SaveFile(Slot_Path("mode.dat"), mb, 4);
 }
 
 /* Write everything now.  Used when leaving or saving the world.           */
@@ -1758,19 +2564,16 @@ static void SaveEverything(void)
 
 static void LoadGameMode(void)
 {
-    HANDLE hf;
-    DWORD  nr;
-    char   mb[4] = { MODE_CREATIVE, 0, 0, 0 };
+    int  nr;
+    char mb[4] = { MODE_CREATIVE, 0, 0, 0 };
 
     g_game_mode = MODE_CREATIVE;
     s_world_gen = WORLD_GEN_FIRST;
     s_load_weather = s_load_weather_left = 0;
     Stream_DrainWrites();
-    hf = CreateFileA("D:\\mode.dat", GENERIC_READ, FILE_SHARE_READ,
-        NULL, OPEN_EXISTING, 0, NULL);
-    if (hf != INVALID_HANDLE_VALUE)
+    if (Slot_ReadFile(Slot_Path("mode.dat"), mb, 4, &nr) > 0)
     {
-        if (ReadFile(hf, mb, 4, &nr, NULL) && nr >= 1)
+        if (nr >= 1)
             g_game_mode = (mb[0] == MODE_SURVIVAL) ? MODE_SURVIVAL : MODE_CREATIVE;
         if (nr >= 2 && mb[1] >= WORLD_GEN_FIRST && mb[1] <= WORLD_GEN_LATEST)
             s_world_gen = mb[1];
@@ -1779,13 +2582,9 @@ static void LoadGameMode(void)
             s_load_weather = mb[2];
             s_load_weather_left = (int)(unsigned char)mb[3] * 4;
         }
-        CloseHandle(hf);
     }
-    /* Give older worlds lakes and snow.  Chunks that the player changed are
-       on disk and stay as they are.  All others are generated again, and the
-       ground outside the lakes is the same in every version.              */
+    /* The loading screen turns an older world into a new one: upgrade.h     */
     s_world_upgraded = s_world_gen < WORLD_GEN_LATEST;
-    s_world_gen = WORLD_GEN_LATEST;
 }
 
 static int LoadSavedGameState(CCSaveState* ss)
@@ -1810,11 +2609,81 @@ static int LoadSavedGameState(CCSaveState* ss)
 }
 
 /* =========================================================================
+   World files
+========================================================================= */
+
+static int s_open = -1;             /* slot whose files are open, or -1     */
+
+/* Before any slot is copied, deleted, or changed.  Saving comes first, and
+   is up to the caller.                                                     */
+static void CloseWorld(void)
+{
+    if (s_open < 0) return;
+    Chunks_ClearLoadedNoSave();
+    Stream_DrainWrites();
+    ChunkCache_Shutdown();
+    db_close();
+    s_open = -1;
+}
+
+/* Close the world without writing anything                                 */
+static void AbandonWorld(void)
+{
+    Chunks_ClearLoadedNoSave();
+    Stream_DrainWrites();
+    ChunkCache_Shutdown();
+    db_abandon();
+    s_open = -1;
+    s_autosave = 0;
+    Mob_Clear();
+    Drop_Clear();
+}
+
+/* Open the current slot with the seed that its world was made with.
+   Returns 0 if its files cannot be read.                                   */
+static int OpenWorld(void)
+{
+    if (s_open == Slot_Current()) return !Slot_ReadFailed();
+    CloseWorld();
+    /* A world from v1.1 may have no chunk file yet, and has this seed       */
+    if (!ChunkCache_StoredSeed(&s_world_seed)) s_world_seed = WORLD_SEED;
+    if (!ChunkCache_Init(s_world_seed)) return 0;
+    db_enable();
+    db_init(DB_PATH);
+    s_open = Slot_Current();
+    return !Slot_ReadFailed();
+}
+
+/* =========================================================================
    State_Enter
 ========================================================================= */
 
 /* Move a new player to grass or snow, in rings around the middle of the
    first chunk                                                             */
+static void FindDryLand(void);
+
+/* Put the player on a floor near this height, for example in a room with a
+   bed.  If there is none, use the surface.                                */
+static void StandNear(float want_y)
+{
+    int x = FastRound(s_player.x), z = FastRound(s_player.z);
+    int y = FastRound(want_y - FEET_BELOW + 0.5f), i;
+    for (i = 0; i < 4; i++, y--)
+    {
+        if (!SolidAt(x, y - 1, z) || SolidAt(x, y, z) || SolidAt(x, y + 1, z)) continue;
+        s_player.y = (float)y - 0.5f + FEET_BELOW + 0.05f;
+        return;
+    }
+    i = Chunks_HighestBlock(x, z);
+    if (i + 6 < world_ground(x, z))
+    {
+        /* The ground has opened up here since the last visit              */
+        FindDryLand();
+        i = Chunks_HighestBlock(FastRound(s_player.x), FastRound(s_player.z));
+    }
+    s_player.y = (float)(i + 2);
+}
+
 static void FindDryLand(void)
 {
     int cx = FastRound(s_player.x), cz = FastRound(s_player.z);
@@ -1826,11 +2695,25 @@ static void FindDryLand(void)
                 if (ABS(x - cx) != r && ABS(z - cz) != r) continue;
                 if (!Chunks_IsLoaded(x, z)) continue;
                 w = Chunks_GetBlock(x, Chunks_HighestBlock(x, z), z);
-                if (w != GRASS && w != SNOW) continue;
+                if (w != GRASS && w != SNOW && w != SAND && w != CLAY &&
+                    w != MUD && w != STONE && w != SLATE) continue;
                 s_player.x = (float)x;
                 s_player.z = (float)z;
                 return;
             }
+}
+
+/* Back to the list of worlds.  The files are as they were, so the player can
+   try again or use the backup.                                             */
+static void LoadFailed(void)
+{
+    Trace("load: failed");
+    AbandonWorld();
+    s_loading_saved_label = 0;
+    s_world_upgraded = 0;
+    State_Enter(STATE_WORLDS);
+    Menu_WorldsMessage(Slot_Problem());
+    Sound_Play(SND_UI_ERROR);
 }
 
 static void State_Enter(GameState eNew)
@@ -1867,8 +2750,14 @@ static void State_Enter(GameState eNew)
         Menu_Init(g_pd3dDevice, Chunks_GetAtlas());
         break;
 
-    case STATE_MODESELECT:
-        Menu_ModeSelectOpen();
+    case STATE_WORLDS:
+        if (s_ePrevState == STATE_LOADING)
+        {
+            /* The loading screen may have freed the fonts                  */
+            Hud_Init();
+            Menu_Init(g_pd3dDevice, Chunks_GetAtlas());
+        }
+        Menu_WorldsOpen();
         break;
 
     case STATE_SETTINGS:
@@ -1893,10 +2782,19 @@ static void State_Enter(GameState eNew)
             LoadingProgress(0, 100);
 
         Chunks_ClearLoadedNoSave();
+        if (s_loading_resume && !OpenWorld()) { LoadFailed(); return; }
 
         memset(&s_player, 0, sizeof(s_player));
         s_player.item = 0;
         s_day_time = 0.80f;     /* morning                                */
+        s_days = 1;
+        s_played = 0.f;
+        if (s_loading_resume && Slot_Info(Slot_Current()))
+        {
+            s_days = Slot_Info(Slot_Current())->days;
+            s_played = (float)Slot_Info(Slot_Current())->seconds;
+            if (s_days < 1) s_days = 1;
+        }
         s_autosave = 0;
         s_mining = 0;
         s_mine_valid = 0;
@@ -1908,28 +2806,52 @@ static void State_Enter(GameState eNew)
         Drop_Clear();
         Hud_NewWorld();
         Water_Clear();
+        Fire_Clear();
+        Map_Clear();
         Grow_Clear();
         Chest_Clear();
+        Smelt_Clear();
         Weather_Clear();
         s_breath = BREATH_SECONDS;
         s_in_water = s_eye_water = 0;
+        s_gloom = s_mist = 0.f;
+        Ambient_Clear();
 
         {
             CCSaveState ss;
-            int loaded_saved_state = 0;
+            int loaded_saved_state = 0, lift = 0, upgraded;
+            const int resumed = s_loading_resume;
+
+            if (s_loading_resume && s_world_upgraded)
+            {
+                int from = s_world_gen;
+                LoadingSetPhase(0, 50);
+                upgraded = Upgrade_Run(s_world_seed, g_game_mode == MODE_SURVIVAL, from, LoadingProgressPhase);
+                if (upgraded < 0) { LoadFailed(); return; }
+                if (upgraded)
+                {
+                    if (WORLD_GEN_SHALLOW(from)) lift = DEEP_BASE;
+                    s_world_gen = WORLD_GEN_LATEST;
+                }
+                else s_world_upgraded = -1;         /* it stays as it was   */
+            }
+            else Upgrade_LoadKept(s_world_seed);
 
             if (s_loading_resume)
                 loaded_saved_state = LoadSavedGameState(&ss);
+            if (Slot_ReadFailed()) { LoadFailed(); return; }
 
             if (loaded_saved_state)
             {
                 s_player.x = ss.x;
-                s_player.y = ss.y;
+                s_player.y = ss.y + (float)lift;
                 s_player.z = ss.z;
                 s_player.rx = ss.rx;
                 s_player.ry = ss.ry;
                 s_day_time = ss.day_time;
                 Weather_Set(s_load_weather, s_load_weather_left);
+                Fire_Load(s_world_seed);    /* before the chunks are built  */
+                if (lift) Fire_Lift(lift);
             }
             else
             {
@@ -1940,10 +2862,29 @@ static void State_Enter(GameState eNew)
             }
 
             Chunks_SetWorld(s_world_seed, g_game_mode == MODE_SURVIVAL, s_world_gen);
+            if (!loaded_saved_state)
+            {
+                int x = CHUNK_SIZE / 2, z = CHUNK_SIZE / 2;
+                /* A world whose save.dat is gone goes on at the respawn point */
+                if (resumed && g_game_mode == MODE_SURVIVAL && Surv_Load(s_world_seed))
+                {
+                    x = FastRound(g_surv.spawn_x);
+                    z = FastRound(g_surv.spawn_z);
+                }
+                else
+                    world_start((unsigned int)GetTickCount() * 2654435761u, &x, &z);
+                s_player.x = (float)x;
+                s_player.z = (float)z;
+            }
             /* chunk work below updates progress via LoadingProgressPhase  */
             LoadingSetPhase(0, 100);
             Chunks_LoadAround(s_player.x, s_player.z, g_view_distance,
                 LoadingProgressPhase);
+
+            /* New caves may have opened under the player                   */
+            if (loaded_saved_state && s_world_upgraded > 0 && !s_player.flying &&
+                !Chunks_IsEdited(FastRound(s_player.x), FastRound(s_player.z)))
+                StandNear(s_player.y);
 
             /* Snap Y to surface only on a new game. Saved Y is already exact. */
             if (!loaded_saved_state)
@@ -1955,19 +2896,25 @@ static void State_Enter(GameState eNew)
             }
 
             if (g_game_mode == MODE_SURVIVAL &&
-                (!loaded_saved_state || !Surv_Load(s_world_seed)))
+                (!resumed || !Surv_Load(s_world_seed)))
             {
                 Surv_NewGame();
                 g_surv.spawn_x = s_player.x;
                 g_surv.spawn_y = s_player.y;
                 g_surv.spawn_z = s_player.z;
             }
+            else if (lift) g_surv.spawn_y += (float)lift;
             s_last_health = g_surv.health;
-            if (loaded_saved_state) Chest_Load(s_world_seed);
+            if (resumed)
+            {
+                Chest_Load(s_world_seed);
+                if (lift) Chest_Lift(lift);
+                Smelt_Load(s_world_seed);
+            }
 
             /* Animals of this world, or a first set for a new one.  Worlds
                from before v1.5 count as new here.                         */
-            if (!loaded_saved_state || !Mob_Load(s_world_seed))
+            if (!resumed || !Mob_Load(s_world_seed))
             {
                 MobPlayer p;
                 memset(&p, 0, sizeof(p));
@@ -1976,8 +2923,21 @@ static void State_Enter(GameState eNew)
                 p.z = s_player.z;
                 Mob_Populate(&p);
             }
-            if (loaded_saved_state && s_world_upgraded)
-                Hud_Message("This world now has lakes and snow");
+            else if (s_world_upgraded > 0) { Mob_Lift((float)lift); Drop_Lift((float)lift); }
+            /* Nothing of this world has been saved yet.  Leave it at that if
+               part of it could not be read.                                */
+            if (Slot_ReadFailed()) { LoadFailed(); return; }
+            if (s_world_upgraded > 0)
+            {
+                SaveEverything();
+                Slot_UpgradeDone();
+                Hud_Message("This world now has the new lands");
+            }
+            if (s_world_upgraded < 0) Hud_Message(Slot_Problem()[0] ? Slot_Problem() : "This world could not be upgraded");
+            {
+                const char* damaged = Slot_TakeDamaged();
+                if (damaged) Hud_Message(damaged);
+            }
             s_world_upgraded = 0;
             if (Mobdef_Failed()) Hud_Message("Mob files are missing. Copy the mobs folder.");
         }
@@ -2020,21 +2980,36 @@ static void Title_Draw(void)
     Render_EndFrame();
 }
 
+/* Load the world in the current slot */
+static void ContinueWorld(void)
+{
+    if (s_open != Slot_Current() && !Slot_Check(Slot_Current()))
+    {
+        if (s_eState != STATE_WORLDS) State_Enter(STATE_WORLDS);
+        Menu_WorldsMessage(Slot_Problem());
+        Sound_Play(SND_UI_ERROR);
+        return;
+    }
+    s_loading_resume = 1;
+    s_loading_saved_label = 1;
+    LoadGameMode();
+    StartFadeOut(STATE_LOADING);
+}
+
 static void MainMenu_Update(WORD pressed)
 {
     int action;
     Menu_MainUpdate(pressed);
     action = Menu_MainAction();
-    if (action == MENU_ACTION_NEW_GAME)
+    if (action == MENU_ACTION_WORLDS)
     {
-        StartFadeOut(STATE_MODESELECT);
+        StartFadeOut(STATE_WORLDS);
     }
     else if (action == MENU_ACTION_RESUME)
     {
-        s_loading_resume = 1;
-        s_loading_saved_label = 1;
-        LoadGameMode();
-        StartFadeOut(STATE_LOADING);
+        /* The world that was played last                                   */
+        if (Slot_Info(Slot_Current())) ContinueWorld();
+        else StartFadeOut(STATE_WORLDS);
     }
     else if (action == MENU_ACTION_SETTINGS)
     {
@@ -2062,45 +3037,105 @@ static void MainMenu_Draw(void)
 }
 
 /* =========================================================================
-   Mode Select  (New Game -> CREATIVE / SURVIVAL)
-   UI lives in menu.cpp -- this just wires the result to game state.
+   Worlds
+   UI lives in menu.cpp -- this does the work that it asks for.
 ========================================================================= */
 
-/* Wipe world + db and kick off generation for the chosen mode            */
-static void StartNewGame(int mode)
+/* Make a new world in the current slot, which has to be free.  seed is 0 for
+   a random one.                                                            */
+static void StartNamedGame(const char* name, int mode, int seed)
 {
-    int ns = (int)GetTickCount();
+    int ns = seed ? seed : (int)GetTickCount();
+    CloseWorld();
+    Slot_Erase(Slot_Current());
     g_game_mode = mode;
     s_world_seed = ns;
     s_world_gen = WORLD_GEN_LATEST;
     s_world_upgraded = 0;
-    Chunks_ClearLoadedNoSave();
-    ChunkCache_DeleteAll();
-    ChunkCache_Init(ns);
-    Surv_DeleteSave();
-    Mob_DeleteSave();
-    Chest_DeleteSave();
-    db_close();
-    DeleteFileA(DB_PATH);
+    Slot_Begin(name, ns, mode);
+    if (!ChunkCache_Init(ns))
+    {
+        Menu_WorldsMessage("The world could not be created");
+        Sound_Play(SND_UI_ERROR);
+        return;
+    }
     db_enable();
-    db_init((char*)DB_PATH);
+    db_init(DB_PATH);
+    s_open = Slot_Current();
     s_loading_resume = 0;
     s_loading_saved_label = 0;
     StartFadeOut(STATE_LOADING);
 }
 
-static void ModeSelect_Update(WORD pressed)
+static void StartNewGame(int mode) { StartNamedGame("World", mode, 0); }
+
+/* Progress of a copy.  The disk work is on this thread, so draw from here  */
+static void WorldProgress(int done, int total)
 {
-    int r = Menu_ModeSelectUpdate(pressed);
-    if (r == MODESEL_CREATIVE)      StartNewGame(MODE_CREATIVE);
-    else if (r == MODESEL_SURVIVAL) StartNewGame(MODE_SURVIVAL);
-    else if (r == MODESEL_BACK)     StartFadeOut(STATE_MAIN_MENU);
+    static DWORD s_last = 0;
+    DWORD now = GetTickCount();
+    if (now - s_last < 100 && done < total) return;
+    s_last = now;
+    Trace_Beat();
+    Audio_Update();
+    Render_BeginFrame(0xFF000000);
+    Menu_WorldsBusyDraw((float)done / (float)(total > 0 ? total : 1));
+    Render_EndFrame();
 }
 
-static void ModeSelect_Draw(void)
+static void Worlds_Update(WORD pressed)
+{
+    int action = Menu_WorldsUpdate(pressed), slot = Menu_WorldsSlot(), ok = 1, k;
+    if (action == WORLDS_NONE) return;
+    if (action == WORLDS_BACK) { StartFadeOut(STATE_MAIN_MENU); return; }
+    if (action == WORLDS_PLAY)
+    {
+        Slot_Select(slot);
+        ContinueWorld();
+        return;
+    }
+    if (action == WORLDS_CREATE)
+    {
+        Slot_Select(slot);
+        StartNamedGame(Menu_WorldsName(), Menu_WorldsMode(), Menu_WorldsSeed());
+        return;
+    }
+    CloseWorld();
+    switch (action)
+    {
+    case WORLDS_RENAME:
+        ok = Slot_Rename(slot, Menu_WorldsName());
+        Menu_WorldsMessage(ok ? "Renamed" : "The name could not be saved");
+        break;
+    case WORLDS_COPY:
+        for (k = 0; k < SLOT_COUNT && Slot_Info(k); k++) {}
+        if (k == SLOT_COUNT) { Menu_WorldsMessage("No slot is free. Delete a world first"); break; }
+        WorldProgress(0, 1);
+        ok = Slot_Copy(slot, k, WorldProgress);
+        Menu_WorldsMessage(ok ? "Copied" : Slot_Problem());
+        break;
+    case WORLDS_BACKUP:
+        WorldProgress(0, 1);
+        ok = Slot_Backup(slot, WorldProgress);
+        Menu_WorldsMessage(ok ? "Backup saved" : Slot_Problem());
+        break;
+    case WORLDS_RESTORE:
+        WorldProgress(0, 1);
+        ok = Slot_Restore(slot, WorldProgress);
+        Menu_WorldsMessage(ok ? "The backup is back in place" : Slot_Problem());
+        break;
+    case WORLDS_DELETE:
+        Slot_Delete(slot);
+        Menu_WorldsMessage("Deleted");
+        break;
+    }
+    if (!ok) Sound_Play(SND_UI_ERROR);
+}
+
+static void Worlds_Draw(void)
 {
     Render_BeginFrame(0xFF000000);
-    Menu_ModeSelectDraw();
+    Menu_WorldsDraw();
     FadeDraw();
     Render_EndFrame();
 }
@@ -2132,6 +3167,8 @@ static void Overlay_Draw(void)
         Hud_InvDraw();
     else if (s_eState == STATE_CHEST)
         Hud_ChestDraw();
+    else if (s_eState == STATE_FURNACE)
+        Hud_FurnaceDraw();
     else
         Hud_DrawDeath();
     FadeDraw();
@@ -2141,8 +3178,6 @@ static void Overlay_Draw(void)
 /* Back to the spawn point with full health.  The inventory is kept.       */
 static void Respawn(void)
 {
-    int hb;
-
     Surv_Respawn();
     Mob_ClearHostile();         /* a fair start */
     s_last_health = g_surv.health;
@@ -2158,8 +3193,7 @@ static void Respawn(void)
     s_loading_saved_label = 0;
 
     /* The ground may have changed since the spawn point was set            */
-    hb = Chunks_HighestBlock(FastRound(s_player.x), FastRound(s_player.z));
-    s_player.y = (float)(hb + 2);
+    StandNear(g_surv.spawn_y);
     s_last_tick = GetTickCount();
     s_eState = STATE_PLAY;
 }
@@ -2169,7 +3203,7 @@ static void MenuSounds(WORD pressed)
 {
     switch (s_eState)
     {
-    case STATE_MAIN_MENU: case STATE_MODESELECT: case STATE_SETTINGS:
+    case STATE_MAIN_MENU: case STATE_WORLDS: case STATE_SETTINGS:
     case STATE_HELP: case STATE_PAUSED:
         break;
     case STATE_TITLE: case STATE_DEAD:
@@ -2219,21 +3253,16 @@ void __cdecl main(void)
     Tex_PreloadFinish();
     Sound_Init();
 
-    /* DB and chunk system init                                            */
-    db_enable();
-    db_init((char*)DB_PATH);
-
-    /* Open the saved world with its own seed.  Any other seed makes the
-       chunk cache delete it.                                              */
-    if (!ChunkCache_StoredSeed(&s_world_seed))
-        s_world_seed = WORLD_SEED;
-    if (FAILED(Chunks_Init(s_world_seed)))
+    /* Worlds.  Their files open when one is loaded: see OpenWorld()       */
+    Slot_Init();
+    if (FAILED(Chunks_Init()))
         return;
 
     /* Menu init -- loads settings, creates font, Tex_Load hits the cache  */
     Menu_Init(g_pd3dDevice, Chunks_GetAtlas());
     Sound_ApplyVolume();
     Hud_Init();
+    Map_Init();                 /* without it there is just no map         */
 
     TitleTex_Load();
 
@@ -2280,6 +3309,7 @@ void __cdecl main(void)
         }
         else
         {
+            Sonar_Stop();
             PumpInput();
             btns = GetButtons();
             pressed = btns & ~s_wPrevBtns;
@@ -2306,8 +3336,8 @@ void __cdecl main(void)
                     MainMenu_Update(pressed);
                     break;
 
-                case STATE_MODESELECT:
-                    ModeSelect_Update(pressed);
+                case STATE_WORLDS:
+                    Worlds_Update(pressed);
                     break;
 
                 case STATE_SETTINGS:
@@ -2354,12 +3384,6 @@ void __cdecl main(void)
                         SaveEverything();
                         StartFadeOut(STATE_MAIN_MENU);
                         break;
-                    case MENU_ACTION_NEW_GAME:
-                        /* Backing out of mode select leads to the main menu,
-                           so save first                                   */
-                        SaveEverything();
-                        StartFadeOut(STATE_MODESELECT);
-                        break;
                     }
                     break;
 
@@ -2376,8 +3400,21 @@ void __cdecl main(void)
 
                 case STATE_CHEST:
                     s_last_tick = GetTickCount();
-                    if (Hud_ChestUpdate(btns, pressed)) s_eState = STATE_PLAY;
+                    if (Hud_ChestUpdate(btns, pressed)) { Surv_NoteItems(); s_eState = STATE_PLAY; }
                     break;
+
+                case STATE_FURNACE:
+                {
+                    DWORD now = GetTickCount();
+                    float dt_ui = (float)(now - s_last_tick) / 1000.f;
+                    if (dt_ui > MAX_DT) dt_ui = MAX_DT;
+                    s_last_tick = now;
+                    Hud_Update(dt_ui);
+                    /* The only screen that time does not stop for          */
+                    Smelt_Update(dt_ui);
+                    if (Hud_FurnaceUpdate(btns, pressed)) { Surv_NoteItems(); s_eState = STATE_PLAY; }
+                    break;
+                }
 
                 case STATE_DEAD:
                     if (pressed & BTN_A) Respawn();
@@ -2396,8 +3433,8 @@ void __cdecl main(void)
                 Title_Draw();
             else if (s_eState == STATE_MAIN_MENU)
                 MainMenu_Draw();
-            else if (s_eState == STATE_MODESELECT)
-                ModeSelect_Draw();
+            else if (s_eState == STATE_WORLDS)
+                Worlds_Draw();
             else if (s_eState == STATE_SETTINGS)
             {
                 Render_BeginFrame(0xFF000000);
@@ -2415,6 +3452,7 @@ void __cdecl main(void)
             else if (s_eState == STATE_PAUSED)
                 Paused_Draw();
             else if (s_eState == STATE_INVENTORY || s_eState == STATE_CHEST ||
+                s_eState == STATE_FURNACE ||
                 s_eState == STATE_DEAD)
                 Overlay_Draw();
             else if (s_eState == STATE_GUIDE)

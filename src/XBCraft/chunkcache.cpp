@@ -22,6 +22,7 @@
 #include "util.h"
 #include "item.h"
 #include "stream.h"
+#include "slot.h"
 
 /* =========================================================================
    File format constants
@@ -88,10 +89,14 @@ static int cc_seek(int offset)
     return (r != INVALID_SET_FILE_POINTER) ? 1 : 0;
 }
 
+static int s_short = 0;     /* the last cc_read() ran into the end of the file */
+
 static int cc_read(void* buf, int size)
 {
     DWORD got = 0;
+    s_short = 0;
     if (!ReadFile(s_hFile, buf, (DWORD)size, &got, NULL)) return 0;
+    s_short = (int)got < size;
     return ((int)got == size) ? 1 : 0;
 }
 
@@ -192,6 +197,21 @@ static int cc_find_slot(int p, int q, int* empty_slot)
    Scan order: x outer, z mid, y inner (column-major -- best compression).
 ========================================================================= */
 
+#define WIDE_MARK  'W'
+
+/* Entries in the table of wide ids at buf, or -1 if it is corrupt          */
+static int cc_wides(const unsigned char* buf, int size)
+{
+    int i, n;
+    if (size <= 0) return 0;                /* from before v2.0.1          */
+    if (size < 2 || buf[0] != WIDE_MARK) return -1;
+    n = buf[1];
+    if (n > WIDE_SLOTS || size < 2 + n * 2) return -1;
+    for (i = 0; i < n; i++)
+        if ((buf[2 + i * 2] | (buf[3 + i * 2] << 8)) < BLOCK_WIDE) return -1;
+    return n;
+}
+
 /* Returns number of bytes written, or 0 if buf is too small.             */
 static int cc_rle_encode(const BlockGrid* g, unsigned char* buf, int buf_size)
 {
@@ -217,6 +237,18 @@ static int cc_rle_encode(const BlockGrid* g, unsigned char* buf, int buf_size)
                 *out++ = (unsigned char)(run > 255 ? 255 : run);
                 *out++ = (unsigned char)w;
             }
+        }
+    }
+    /* The table of wide ids, if the chunk has one: see grid.h             */
+    if (g->wides)
+    {
+        if (out + 2 + g->wides * 2 > end) return 0;
+        *out++ = WIDE_MARK;
+        *out++ = (unsigned char)g->wides;
+        for (col = 0; col < g->wides; col++)
+        {
+            *out++ = (unsigned char)(g->wide[col] & 0xFF);
+            *out++ = (unsigned char)(g->wide[col] >> 8);
         }
     }
     return (int)(out - buf);
@@ -252,6 +284,11 @@ static int cc_rle_decode(const unsigned char* buf, int buf_size, BlockGrid* g)
             for (; run > 0; run--) { *p = (unsigned char)w; p += GRID_LAYER; }
         }
     }
+    col = cc_wides(buf + pos, buf_size - pos);
+    if (col < 0) return 0;
+    for (g->wides = 0; g->wides < col; g->wides++)
+        g->wide[g->wides] = (unsigned short)(buf[pos + 2 + g->wides * 2] |
+            (buf[pos + 3 + g->wides * 2] << 8));
     return 1;
 }
 
@@ -292,7 +329,7 @@ static int cc_upgrade_index(void)
     int      old_next = s_next_offset, old_count = s_chunk_count;
     int      i, empty, slot, ok = 1;
 
-    hNew = CreateFileA("D:\\chunks.new", GENERIC_READ | GENERIC_WRITE,
+    hNew = CreateFileA(Slot_Path("chunks.new"), GENERIC_READ | GENERIC_WRITE,
         0, NULL, CREATE_ALWAYS, 0, NULL);
     if (hNew == INVALID_HANDLE_VALUE) return 0;
 
@@ -333,7 +370,7 @@ static int cc_upgrade_index(void)
     if (!ok)
     {
         CloseHandle(hNew);
-        DeleteFileA("D:\\chunks.new");
+        DeleteFileA(Slot_Path("chunks.new"));
         if (s_index) free(s_index);
         s_hFile = hOld;
         s_index = old_index;
@@ -347,37 +384,63 @@ static int cc_upgrade_index(void)
     free(old_index);
     CloseHandle(hNew);
     CloseHandle(hOld);
-    DeleteFileA("D:\\chunks.dat");
-    MoveFileA("D:\\chunks.new", "D:\\chunks.dat");
-    s_hFile = CreateFileA("D:\\chunks.dat", GENERIC_READ | GENERIC_WRITE,
+    DeleteFileA(Slot_Path("chunks.dat"));
+    MoveFileA(Slot_Path("chunks.new"), Slot_Path("chunks.dat"));
+    s_hFile = CreateFileA(Slot_Path("chunks.dat"), GENERIC_READ | GENERIC_WRITE,
         0, NULL, OPEN_EXISTING, 0, NULL);
     return s_hFile != INVALID_HANDLE_VALUE;
 }
 
-/* Reads the seed that the saved world was created with.                   */
+/* Returns 1, 0 if there is no such file, -1 if it cannot be read, or -2 if
+   it is no chunk file                                                      */
+static int cc_probe(const char* path, int* seed)
+{
+    unsigned char* buf;
+    unsigned char  hdr[CC_HEADER_SIZE];
+    int            got, cap, ver, r;
+
+    r = Slot_ReadFile(path, hdr, CC_HEADER_SIZE, &got);
+    if (r <= 0) return r;
+    if (got != CC_HEADER_SIZE) return -2;
+    if (hdr[0] != CC_MAGIC_0 || hdr[1] != CC_MAGIC_1 ||
+        hdr[2] != CC_MAGIC_2 || hdr[3] != CC_MAGIC_3) return -2;
+    memcpy(&ver, hdr + 4, 4);
+    memcpy(&cap, hdr + 16, 4);
+    if (ver != CC_VERSION || cap <= 0 || cap > CC_INDEX_MAX || (cap & (cap - 1))) return -2;
+    memcpy(seed, hdr + 8, 4);
+
+    /* The index has to be readable too                                     */
+    cap = CC_HEADER_SIZE + cap * CC_ENTRY_SIZE;
+    buf = (unsigned char*)malloc((size_t)cap);
+    if (!buf) return -1;
+    r = Slot_ReadFile(path, buf, cap, &got);
+    free(buf);
+    return r > 0 && got != cap ? -2 : r;
+}
+
+int ChunkCache_Probe(const char* path)
+{
+    int seed;
+    return cc_probe(path, &seed);
+}
+
 int ChunkCache_StoredSeed(int* seed)
 {
-    unsigned char hdr[CC_HEADER_SIZE];
-    HANDLE hf;
-    DWORD  got = 0;
-    int    ver;
+    return cc_probe(Slot_Path("chunks.dat"), seed);
+}
 
-    hf = CreateFileA("D:\\chunks.dat", GENERIC_READ, FILE_SHARE_READ,
-        NULL, OPEN_EXISTING, 0, NULL);
-    if (hf == INVALID_HANDLE_VALUE) return 0;
-    if (!ReadFile(hf, hdr, CC_HEADER_SIZE, &got, NULL)) got = 0;
-    CloseHandle(hf);
-    if (got != CC_HEADER_SIZE) return 0;
-    if (hdr[0] != CC_MAGIC_0 || hdr[1] != CC_MAGIC_1 ||
-        hdr[2] != CC_MAGIC_2 || hdr[3] != CC_MAGIC_3) return 0;
-    memcpy(&ver, hdr + 4, 4);
-    if (ver != CC_VERSION) return 0;
-    memcpy(seed, hdr + 8, 4);
-    return 1;
+void ChunkCache_Recover(const char* dir)
+{
+    char a[64], b[64];
+    strcpy(a, dir); strcat(a, "\\chunks.new");
+    strcpy(b, dir); strcat(b, "\\chunks.dat");
+    /* The header of the new file is written last, so a valid one is complete */
+    if (ChunkCache_Probe(b) == 0 && ChunkCache_Probe(a) > 0) MoveFileA(a, b);
 }
 
 int ChunkCache_Init(int seed)
 {
+    int stored, probe;
     cc_finish_writes(1);
     if (s_hFile != INVALID_HANDLE_VALUE)
     {
@@ -386,14 +449,16 @@ int ChunkCache_Init(int seed)
     }
     s_seed = seed;
 
-    /* Try to open existing file                                           */
-    s_hFile = CreateFileA("D:\\chunks.dat",
-        GENERIC_READ | GENERIC_WRITE,
-        0, NULL, OPEN_EXISTING, 0, NULL);
-
-    if (s_hFile != INVALID_HANDLE_VALUE)
+    /* A file that is there is opened or left alone.  Only Slot_Erase() and
+       Slot_Delete() remove worlds.                                        */
+    probe = ChunkCache_StoredSeed(&stored);
+    if (probe < 0) return 0;
+    if (probe > 0)
     {
-        /* Validate header -- if bad (wrong seed, version) recreate        */
+        s_hFile = CreateFileA(Slot_Path("chunks.dat"),
+            GENERIC_READ | GENERIC_WRITE,
+            0, NULL, OPEN_EXISTING, 0, NULL);
+        if (s_hFile == INVALID_HANDLE_VALUE) { Slot_FailRead("chunks.dat"); return 0; }
         if (cc_read_header() && cc_alloc_index() &&
             cc_seek(CC_HEADER_SIZE) &&
             cc_read(s_index, s_index_cap * CC_ENTRY_SIZE))
@@ -402,15 +467,15 @@ int ChunkCache_Init(int seed)
             if (s_index_cap < CC_INDEX_CAP) cc_upgrade_index();
             return s_hFile != INVALID_HANDLE_VALUE;
         }
-        /* Header mismatch -- close and recreate                          */
         CloseHandle(s_hFile);
         s_hFile = INVALID_HANDLE_VALUE;
-        DeleteFileA("D:\\chunks.dat");
-        DeleteFileA("D:\\save.dat");
+        if (s_index) { free(s_index); s_index = NULL; }
+        Slot_FailRead("chunks.dat");
+        return 0;
     }
 
     /* Create new file                                                     */
-    s_hFile = CreateFileA("D:\\chunks.dat",
+    s_hFile = CreateFileA(Slot_Path("chunks.dat"),
         GENERIC_READ | GENERIC_WRITE,
         0, NULL, CREATE_ALWAYS, 0, NULL);
     if (s_hFile == INVALID_HANDLE_VALUE) return 0;
@@ -425,6 +490,15 @@ int ChunkCache_Init(int seed)
     if (!cc_write_header()) return 0;
     if (!cc_blank_index())  return 0;
 
+    return 1;
+}
+
+int ChunkCache_Entry(int i, int* p, int* q)
+{
+    if (!s_index || i < 0 || i >= s_index_cap) return -1;
+    if (!(s_index[i].flags & CC_ENTRY_OCCUPIED) || s_index[i].size <= 0) return 0;
+    *p = s_index[i].p;
+    *q = s_index[i].q;
     return 1;
 }
 
@@ -463,7 +537,7 @@ unsigned char* ChunkCache_Pack(const BlockGrid* g, int* size)
     }
 
     /* Worst case: a new run at every block, plus the air above            */
-    cap = GRID_LAYER * 2 * (g->top + 2);
+    cap = GRID_LAYER * 2 * (g->top + 2) + 2 + WIDE_SLOTS * 2;
     big = (unsigned char*)malloc((size_t)cap);
     if (!big) return NULL;
     n = cc_rle_encode(g, big, cap);
@@ -493,7 +567,7 @@ int ChunkCache_Validate(const unsigned char* data, int size, int* top)
         }
         if (y != WORLD_Y_MAX) return 0;
     }
-    return 1;
+    return cc_wides(data + pos, size - pos) >= 0;
 }
 
 /* =========================================================================
@@ -643,13 +717,23 @@ struct CCRead {
     int            offset, size;
     int            ready;           /* served from a pending write         */
     int            tries;
+    int            damaged;         /* the file ends before the data does  */
     unsigned char* data;
 };
 
 static int cc_run_read(StreamJob* job)
 {
     CCRead* r = (CCRead*)job->user;
-    return cc_seek(r->offset) && cc_read(r->data, r->size);
+    if (!cc_seek(r->offset)) return 0;
+    if (cc_read(r->data, r->size)) return 1;
+    r->damaged = s_short;
+    return 0;
+}
+
+int ChunkCache_Has(int p, int q)
+{
+    int empty, slot = cc_find_slot(p, q, &empty);
+    return slot >= 0 && s_index[slot].size > 0;
 }
 
 CCRead* ChunkCache_BeginRead(int p, int q)
@@ -693,7 +777,18 @@ int ChunkCache_PollRead(CCRead* r, unsigned char** data, int* size, int* top)
         Stream_Submit(&r->job);
         return 0;
     }
-    if (result > 0 && !ChunkCache_Validate(r->data, r->size, top)) result = -1;
+    if (result < 0 && r->damaged) result = -2;
+    if (result > 0 && !ChunkCache_Validate(r->data, r->size, top))
+    {
+        /* Wrong once may be a bad read.  Wrong every time is a bad file.  */
+        if (!r->ready && r->tries < 3)
+        {
+            r->tries++;
+            Stream_Submit(&r->job);
+            return 0;
+        }
+        result = -2;
+    }
     if (result > 0)
     {
         *data = r->data;
@@ -738,32 +833,26 @@ int ChunkCache_SaveState(CCSaveState* s)
     memcpy(buf + 28, &s->ry, 4);
     memcpy(buf + 32, &s->day_time, 4);
 
-    Stream_SaveFile("D:\\save.dat", buf, CS_SIZE);
+    Stream_SaveFile(Slot_Path("save.dat"), buf, CS_SIZE);
     return 1;
 }
 
 int ChunkCache_LoadState(CCSaveState* s)
 {
-    HANDLE hf;
     unsigned char buf[CS_SIZE];
-    DWORD got;
-    int stored_seed, ver;
+    int got, stored_seed, ver;
 
     Stream_DrainWrites();
-    hf = CreateFileA("D:\\save.dat", GENERIC_READ, FILE_SHARE_READ,
-        NULL, OPEN_EXISTING, 0, NULL);
-    if (hf == INVALID_HANDLE_VALUE) return 0;
-    ReadFile(hf, buf, CS_SIZE, &got, NULL);
-    CloseHandle(hf);
-
-    if ((int)got != CS_SIZE) return 0;
-    if (buf[0] != CS_MAGIC_0 || buf[1] != CS_MAGIC_1 ||
-        buf[2] != CS_MAGIC_2 || buf[3] != CS_MAGIC_3) return 0;
-
+    if (Slot_ReadFile(Slot_Path("save.dat"), buf, CS_SIZE, &got) <= 0) return 0;
     memcpy(&ver, buf + 4, 4);
     memcpy(&stored_seed, buf + 8, 4);
-    if (ver != CS_VERSION)    return 0;
-    if (stored_seed != s_seed) return 0;  /* seed mismatch -- stale save  */
+    if (got != CS_SIZE || buf[0] != CS_MAGIC_0 || buf[1] != CS_MAGIC_1 ||
+        buf[2] != CS_MAGIC_2 || buf[3] != CS_MAGIC_3 || ver != CS_VERSION ||
+        stored_seed != s_seed)              /* of another world            */
+    {
+        Slot_SetAside(Slot_Path("save.dat"));
+        return 0;
+    }
 
     memcpy(&s->x, buf + 12, 4);
     memcpy(&s->y, buf + 16, 4);
@@ -783,6 +872,6 @@ void ChunkCache_DeleteAll(void)
         CloseHandle(s_hFile);
         s_hFile = INVALID_HANDLE_VALUE;
     }
-    DeleteFileA("D:\\chunks.dat");
-    DeleteFileA("D:\\save.dat");
+    DeleteFileA(Slot_Path("chunks.dat"));
+    DeleteFileA(Slot_Path("save.dat"));
 }

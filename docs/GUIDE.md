@@ -4,14 +4,18 @@
 
 This guide covers the original Xbox version of [XBCraft](../README.md), built by Darkone83 and Team Resurgent from [Michael Fogleman’s Craft](https://github.com/fogleman/Craft). You can play offline on a stock 64 MB console set up for homebrew.
 
-[Controls](#controls) · [First night](#survival-mode) · [Furnace](#furnace) · [Workbench](#workbench) · [Recipes](#recipes) · [Settings](#settings) · [Worlds and backups](#save-system) · [Build from source](#building-from-source)
+[Controls](#controls) · [First night](#survival-mode) · [Lands](#lands) · [Ruins](#ruins-on-the-surface) · [Farming](#farming) · [Furnace](#furnace) · [Workbench](#workbench) · [Recipes](#recipes) · [Settings](#settings) · [Worlds and backups](#save-system) · [Build from source](#building-from-source)
+
+**Mob guide** · [Farm animals](#mobs) · [Night enemies](#enemies-and-survival-tips) · [Cave creatures](#cave-creatures) · [The Sentinel](#the-sentinel)
 
 <p align="center">
-  <img src="../img/main.jpg" alt="XBCraft title screen" width="400">
-  <img src="../img/game.jpg" alt="XBCraft on the original Xbox" width="400">
+  <img src="../img/guide/main.jpg" alt="XBCraft main menu with Worlds selected" width="400">
+  <img src="../img/guide/worlds.jpg" alt="Worlds menu with two example saves and a free third slot" width="400">
 </p>
 
-Choose **Creative** to fly and build with the full block palette. Choose **Survival** to gather materials, farm, craft tools and explore ruins. You have three world slots and can set a seed for each new world.
+Open **Worlds** and press **A** on a free slot. Choose **Creative** to fly and build with the full block palette or **Survival** to gather materials, farm, craft tools and explore ruins. You have three world slots and can set a seed for each new world.
+
+*The menu and ruin images were rendered on Linux using the 2.0.2.2 game code. The save slots are examples. Each mob portrait uses the Xbox model and textures at its own scale. [View an Xbox gameplay screenshot](../img/game.jpg).*
 
 ## Features
 
@@ -84,62 +88,80 @@ Select **Worlds**, press **A** on a free slot and set **Mode** to **Survival**. 
 5. Combine a stick and coal to make four torches. Light your shelter before nightfall.
 6. Craft a furnace from eight cobble at the workbench. Press **RT** on the furnace to smelt iron, cook food or bake blocks.
 
+| [Workbench](#workbench) | [Chest](#doors-fences-and-chests) | [Campfire](#campfires) | [Furnace](#furnace) |
+|:---:|:---:|:---:|:---:|
+| <img src="../img/guide/workbench.png" width="68" alt="Workbench with a grid on top"> | <img src="../img/guide/chest.png" width="68" alt="Chest with a metal latch"> | <img src="../img/guide/campfire.png" width="68" alt="Flame over crossed logs"> | <img src="../img/guide/furnace.png" width="68" alt="Unlit stone furnace"> <img src="../img/guide/burning.png" width="68" alt="Flames in the furnace opening"> |
+| Make tools | Store stacks | Cook nearby | Smelt ore or cook food |
+
 Caves are dark, and so is the surface at night. Place torches on the ground or on a wall for light. Burning furnaces also give off light. If you remove the block that holds a torch, the torch drops.
 
 Food restores hunger, and you heal while hunger is high. A full bar lasts about half an hour if you stand still, and about 17 minutes if you keep moving. When it's empty, you stop healing. After two more minutes you slowly lose health, down to three hearts. Hunger alone never kills you. Long falls cause damage. If you die, you return to the spawn point and keep your items.
 
 ### Lands
 
-| Land | What you find there |
-|---|---|
-| Plains | Oaks, birches, lakes, and animals |
-| Cold hills | Snow and pines |
-| Desert | Sandstone, clay, cactus, dead bushes, and dry grass. It never rains. A cactus stings |
-| Marsh | Shallow water, mud, cattails, bamboo, lily pads, vines and marsh mushrooms. Lily pads float on still water, and crops grow on mud |
-| Highlands | Steep hills with slate, heather, thistles and pines |
+| World icon | Land | What you find there |
+|:---:|---|---|
+| <img src="../img/guide/plains.png" width="80" alt="Oak beside a lake"> | **Plains** | Oaks, birches, lakes and grazing animals. Look for tall grass to start a farm. |
+| <img src="../img/guide/cold-hills.png" width="80" alt="Snow-covered pines"> | **Cold hills** | Snow and pines. Pine saplings can grow on snow. |
+| <img src="../img/guide/desert.png" width="80" alt="Cactus beside a stepped temple"> | **Desert** | Sandstone, clay, cactus, dead bushes and dry grass. It never rains here. Watch out for cactus spines. |
+| <img src="../img/guide/marsh.png" width="80" alt="Lily pads and cattails in shallow water"> | **Marsh** | Mud, cattails, bamboo, vines and marsh mushrooms. Lily pads float on still water. You can grow crops on mud. |
+| <img src="../img/guide/highlands.png" width="80" alt="Steep slate cliffs with pines"> | **Highlands** | Steep hills with slate, heather, thistles and pines. |
 
 ### Mini map
 
 The corner map shows nearby land with north at the top and switches to cave view underground. Under **Settings → Mini map**, choose **Near**, **Far** or **Off**.
 
-| Marker | Meaning |
-|---|---|
-| Yellow square | Your spawn point when you carry a compass |
-| Purple square | The ruin marked by the last journal page you read. Distance appears under the map |
-| Red dots | Nearby enemies when you carry a deep bell |
+| Item | Marker | How to use it |
+|:---:|---|---|
+| <img src="../img/guide/compass.png" width="48" alt="Brass compass"> | Yellow square | Carry a **compass** to see your spawn point. |
+| <img src="../img/guide/journal.png" width="48" alt="Torn journal page"> | Purple square | Read a **journal page** to mark a ruin. Its distance appears under the map. |
+| <img src="../img/guide/deep-bell.png" width="48" alt="Bronze deep bell"> | Red dots | Carry a **deep bell** to spot nearby enemies. |
 
 ### Ruins on the surface
 
-Look for old towers, camps, desert temples, and sunken marsh villages. Their chests hold supplies, compasses, and journal pages. Hold a journal page and press RT to mark the closest ruin that you aren't already standing at.
+Hold a journal page and press **RT** to mark the closest ruin other than the one you're standing in. Look for the shapes below as you approach the marker. Search the chests for supplies, compasses and more journal pages.
+
+| Ruined tower | Old camp |
+|:---:|:---:|
+| <img src="../img/guide/ruined-tower.jpg" width="400" alt="Tall mossy stone tower with a broken roofline on a grassy ridge"> | <img src="../img/guide/old-camp.jpg" width="400" alt="Low straw shelters beside a chest on a hillside"> |
+| **Desert temple** | **Sunken marsh village** |
+| <img src="../img/guide/desert-temple.jpg" width="400" alt="Stepped sandstone temple with carved corners and a low entrance"> | <img src="../img/guide/marsh-village.jpg" width="400" alt="Partly flooded wooden houses with straw roofs among cattails"> |
 
 ### The Sentinel
 
-Sentinels stand in desert temples, marsh villages, and sanctuaries. They look like statues. A Sentinel wakes when you come within about three blocks, hit it, or open a chest near it. It hits hard, so wear armor. A pick does the most damage to its stone body. If you get about 20 blocks away, it goes back to its place.
+| Sentinel | Before you open the chest |
+|:---:|---|
+| <img src="../img/guide/sentinel.png" width="210" alt="Stone guardian with amber eyes, heavy fists and a sun carved into its chest"> | Look for a stone statue with a **sun on its chest** in desert temples, marsh villages and sanctuaries. It wakes if it sees you within about three blocks, if you hit it or if you open a nearby chest.<br><br>Wear [iron armor](#armor) and use a **pick** for the most damage. To escape, get 20 blocks from its pedestal or stay out of sight for eight seconds. It heals when it returns to its post. |
 
-In Survival, each defeated Sentinel drops a relic you haven't collected. Once you've collected all three, the reward is three luminite. Carry a relic to use its effect.
+In Survival, a defeated Sentinel drops 2–5 iron ingots, 1–2 luminite and a relic you haven't collected. Once you have all three relics, you get three extra luminite instead of a relic. Carry a relic to use its effect.
 
-| Relic | Effect |
-|---|---|
-| Feather charm | Halves the damage from falls |
-| Ember stone | Press RT to light a campfire, even in the rain. Campfires don't burn you |
-| Deep bell | Chimes when enemies are near, and shows them on the map |
+| Icon | Relic | Effect |
+|:---:|---|---|
+| <img src="../img/guide/feather-charm.png" width="48" alt="White feather on a brown cord"> | Feather charm | Halves the damage from falls. |
+| <img src="../img/guide/ember-stone.png" width="48" alt="Gray stone with an orange core"> | Ember stone | Press **RT** to light a campfire, even in the rain. Campfires don't burn you. |
+| <img src="../img/guide/deep-bell.png" width="48" alt="Bronze bell"> | Deep bell | Chimes when enemies are near and shows them on the [map](#mini-map). |
 
 ### Mobs
 
-Pigs, sheep, and chickens live on grass. Hold LT to hit them, and walk over what they drop.
+Look for these four animals on grass. In Survival, hold food within about nine blocks to lead them home. They flee from enemies, rest together at night and seek cover in storms.
 
-Mossbacks are large grazers that like water, and plants grow faster around them. They leave you alone unless you hit them, and then they charge.
+| Pig | Sheep |
+|:---:|:---:|
+| <img src="../img/guide/pig.png" width="184" alt="Pink pig with a brown patch and square snout"> | <img src="../img/guide/sheep.png" width="184" alt="Cream wool, dark face and dark legs"> |
+| Pigs run when hit. Lead a pair into a fenced pen before you start breeding them. | Use **shears** on an adult for 2–3 wool. In seven minutes you can shear it again. |
+| **Chicken** | **Mossback** |
+| <img src="../img/guide/chicken.png" width="184" alt="Russet chicken with a red comb and yellow legs"> | <img src="../img/guide/mossback.png" width="184" alt="Brown grazer with wooden horns and a blue-green mossy back"> |
+| Chickens fall slowly. Once you own an adult, look for eggs every few minutes while you're nearby. | Look near water. A calm adult gives **milk** and helps nearby plants grow. Hit one and it can charge for 12 seconds. |
 
-Animals run from enemies, rest together at night, and look for a roof or a tree in a storm. Hold food, and they follow you.
+If you're hunting, hold **LT** to attack and walk over the drops to collect them. Only adults drop meat. Cook it in a [furnace](#furnace) or at a [campfire](#campfires) to restore more hunger. See [Gathering](#gathering) for other drops.
 
 ### Your own animals
 
 Press RT on a pig, sheep, chicken, or mossback with grain, seeds, carrots, potatoes, or hay. After the first meal, the animal is yours. The game keeps track of it when you travel, and it usually stays within about 12 blocks of its home. To move its home, lead it somewhere else with food.
 
-- **Young animals** — feed two grown animals of the same kind, close together. The young one grows up in 10 minutes, or sooner if you feed it. The parents rest for 5 minutes.
-- **Wool** — use shears on a sheep. The wool grows back in 7 minutes.
-- **Eggs** — your own chickens lay an egg every few minutes while you're nearby.
-- **Milk** — use an empty bucket on a calm mossback. It has more after 5 minutes.
+- **Breeding** — feed two healthy adults of the same kind that you own. Keep them together and feed the second within 45 seconds of the first. An injured animal uses food to heal first.
+- **Young animals** — the young one grows up in 10 minutes. Each meal while healthy cuts 90 seconds off that time. The parents rest for five minutes.
+- **Milk** — press **RT** with an empty bucket on a calm adult mossback. It has more milk after five minutes.
 
 You can keep up to 32 animals in a world, and up to 14 in one place.
 
@@ -147,7 +169,11 @@ You can keep up to 32 animals in a world, and up to 14 in one place.
 
 Ghouls, crawlers and spitters appear on the surface at night and in unlit mines at any time. They don't appear close to torches, and sunlight kills them. Craft a sword before the first night, and light the area around your base.
 
-Meat restores some hunger raw, and much more when you cook it in a furnace.
+| Ghoul | Crawler | Spitter |
+|:---:|:---:|:---:|
+| <img src="../img/guide/ghoul.png" width="174" alt="Gray-violet humanoid in a torn teal tunic"> | <img src="../img/guide/crawler.png" width="174" alt="Low blue-black insect with six legs and orange markings"> | <img src="../img/guide/spitter.png" width="174" alt="Olive toad with wide-set eyes and a yellow throat"> |
+| Swings at close range. Keep a fence between you and the ghoul or use a bow. | Leaps when you're 2–5 blocks away. Leave room to step sideways. | Spits from up to 10 blocks away. Duck behind a solid block, then close in between shots. |
+| Drops 0–2 cloth | Drops 0–2 silk | Drops 0–2 coal |
 
 To play without enemies, set **Mobs** to **Friendly** in the settings. Creative mode has animals only.
 
@@ -161,7 +187,11 @@ Tunnels connect many of the caves.
 
 Underground ruins include mineshafts, small lit shrines and large dark halls. Their chests hold supplies.
 
-Luminite is a dark ore with glowing green veins, deep down. Mine it with an iron pick, and smelt it with coal. It makes lanterns, glowing bricks, and the sounding hammer. Lanterns stand on a floor or hang from a ceiling.
+Look for glowing green veins in dark rock deep underground. Mine **luminite ore** with an iron pick and smelt the raw mineral in a [furnace](#furnace). Use luminite to craft lanterns, glowing bricks and the sounding hammer. Lanterns stand on a floor or hang from a ceiling.
+
+<img src="../img/guide/luminite.png" width="396" alt="Luminite ore, raw luminite, smelted luminite, sounding hammer and lantern">
+
+*From left to right, the ore block, raw luminite, smelted luminite, sounding hammer and lantern.*
 
 ### Sounding hammer
 
@@ -174,13 +204,18 @@ Hold the hammer, aim at a wall and press **RT**. It checks a passage up to 14 bl
 | Crackle | Brown | Coal |
 | Metallic ring | Pale orange | Iron |
 | Clear chime | Green | Luminite |
-| Three knocks | | A knocker heard you |
+| Three knocks | | A Knocker is nearby |
 
 ### Cave creatures
 
-**Knockers** are blind, and hunt by sound. They hear mining from 13 to 16 blocks away, building from 11, footsteps from 6, and the hammer from 26. Stand still, and they lose you unless they're within two blocks. They go to the place where they heard the noise, so you can lure them away by striking a wall. They don't come near torches and lanterns. Thunder drowns out part of the noise you make. When you hear three knocks, a knocker is really there.
+| Knocker | Chimeback |
+|:---:|:---:|
+| <img src="../img/guide/knocker.png" width="195" alt="Blind pale creature with a broad jaw and long arms"> | <img src="../img/guide/chimeback.png" width="195" alt="Small brown animal with bright green crystals in its armored shell"> |
+| **Three knocks mean a Knocker is nearby.** It hunts by sound. Move toward bright light from a torch or lantern. | **Watch for the green shell.** This gentle animal sheds usable luminite when calm. It curls up when enemies approach. |
 
-**Chimebacks** are gentle. They come to the sound of the hammer, and now and then they shed a luminite crystal. When something threatens them, they roll up in their shells.
+**To escape a Knocker**, strike a wall away from your path, then go quiet. It searches the last place it heard you for up to 12 seconds. It can still sense you within about two blocks. Knockers hear footsteps from six blocks, building from 11, mining from 13–16 and a hammer strike from 26. Thunder shortens those distances.
+
+**To call a Chimeback**, strike a nearby wall with the [sounding hammer](#sounding-hammer). When it reaches the spot you hit, the wait for its next crystal drops by a minute. Keep a torch nearby in case a Knocker hears the same strike.
 
 ### Trees
 
@@ -188,11 +223,19 @@ Leaves drop saplings, apples, and sticks. When you cut the whole trunk, the leav
 
 ### Farming
 
-Tall grass drops seeds. Plant them on dirt or grass in a lit place. Crops grow in four stages, and about twice as fast with water within four blocks or in the rain. Ripe crops are golden, and give grain and enough seeds to plant again.
+Tall grass drops seeds and sometimes carrots or potatoes. Plant them on dirt, grass or mud in a lit place. Crops grow about twice as fast in rain or within four blocks of water, and up to three times as fast on compost.
 
-Tall grass sometimes drops carrots and potatoes too. Point at soil and press RT to plant one, or point elsewhere to eat it. Ripe plants give two to four. Crops grow up to three times as fast on compost.
+| Crop | Growth from left to right | When to harvest |
+|---|---|---|
+| Grain | <img src="../img/guide/grain.png" width="270" alt="Four stages from green shoots to golden heads of grain"> | Wait for the stalks to turn gold. Collect grain and seeds to replant. |
+| Carrot | <img src="../img/guide/carrots.png" width="200" alt="Three stages ending with orange carrot tops"> | Look for orange just above the ground. A ripe plant gives 2–4 carrots. |
+| Potato | <img src="../img/guide/potatoes.png" width="200" alt="Three stages ending with white flowers and tan potatoes"> | Look for white flowers and tan potatoes. A ripe plant gives 2–4 potatoes. |
+
+With a carrot or potato in hand, aim at soil and press **RT** to plant it. Aim away from the soil to eat it.
 
 Press RT on a ripe berry bush to pick it. New berries grow in a few minutes. If you break the bush, it's gone.
+
+Hold a **Knocker bone** and press **RT** to advance a crop one stage, regrow berries on a bare bush or grow a sapling into a tree if there's room.
 
 Brown mushrooms grow in caves, and make stew. Glowcaps light up the cave around them, and you can plant them anywhere.
 
@@ -218,11 +261,11 @@ Withered leaves, animals, and enemies leave small turning models of their items 
 
 At a workbench, open **Slabs and stairs**. Three matching blocks make six slabs. Six matching blocks make four stairs.
 
-| Material group | Choices |
-|---|---|
-| Planks | Ordinary, pine, birch, bog oak |
-| Roofing | Thatch, clay tiles, slate tiles |
-| Masonry | Cobble, stone, brick, mud brick, slate brick, sandstone brick, polished stone, black brick |
+| Material | Blocks | From left to right |
+|---|---|---|
+| Planks | <img src="../img/guide/planks.png" width="175" alt="Four plank colors from light brown to nearly black"> | Ordinary, pine, birch, bog oak |
+| Roofing | <img src="../img/guide/roofs.png" width="130" alt="Straw, terracotta and blue-gray roofs"> | Thatch, clay tiles, slate tiles |
+| Masonry | <img src="../img/guide/masonry.png" width="355" alt="Eight masonry blocks from gray cobble to black brick"> | Cobble, stone, brick, mud brick, slate brick, sandstone brick, polished stone, black brick |
 
 You can walk up stairs and slabs. Two slabs of the same kind make a whole block. Roofs made of stairs and slabs keep out light and rain.
 
@@ -239,6 +282,8 @@ Craft a campfire by hand from 4 sticks and a lump of coal. Place it, and then ho
 A fire that goes out smokes for a while. You can add fuel and light it again.
 
 ### Armor
+
+<img src="../img/guide/iron-armor.png" width="280" alt="Iron helmet, chestplate, leggings and boots in inventory order">
 
 Craft an iron helmet, chestplate, leggings, and boots. Hold a piece and press RT to put it on, or press Y on it in the inventory. A full set blocks 60 percent of the damage from enemies. It doesn't help against falls, hunger, fire, or drowning. Each blow wears it down.
 
@@ -412,7 +457,7 @@ In Creative, look for glowing runes, crystals, bronze lattice, sealed doors and 
 | Wood | Tree trunks | Hand, or an axe for speed |
 | Dirt, sand | Ground | Hand, or a shovel for speed |
 | Cobble | Stone | Wood pick or better |
-| Coal | Coal ore | Wood pick or better |
+| Coal | Coal ore or a [Spitter](#enemies-and-survival-tips) | Wood pick or better for ore, sword for Spitters |
 | Iron ore | Iron ore, deep underground | Stone pick or better |
 | Sapling | Leaves (1 in 14) | Hand |
 | Apple | Leaves (1 in 20) | Hand |
@@ -421,13 +466,13 @@ In Creative, look for glowing runes, crystals, bronze lattice, sealed doors and 
 | Snow | Cold hills | Hand, or a shovel for speed |
 | Water | Lakes | Bucket |
 | Flowers (dyes) | Grass | Hand |
-| Raw meat | Pigs, sheep, chickens | Hand, or a sword for speed |
-| Wool | Sheep | Hand, or a sword for speed |
+| Raw meat | Adult pigs, sheep, chickens and Mossbacks | Hand, or a sword for speed |
+| Wool | Adult sheep | Press **RT** with shears for 2–3 wool, or hunt an unshorn sheep for 1–3 |
 | Feather | Chickens | Hand, or a sword for speed |
 | Cloth | Ghouls | Sword |
 | Silk | Crawlers | Sword |
-| Raw luminite | Luminite ore, deep underground | Iron pick |
-| Luminite | Chimebacks shed it | Walk over it |
+| Raw luminite | Deep ore, sometimes a Knocker or Chimeback | Mine with an iron pick or collect a drop |
+| Luminite | Smelt raw luminite, wait for a calm Chimeback to shed a crystal or defeat a Sentinel | Furnace or collect a drop |
 | Berries | Berry bushes | Press RT |
 | Mushroom, glowcap | Cave floors | Hand |
 | Reeds | Beaches | Hand |
@@ -442,7 +487,7 @@ In Creative, look for glowing runes, crystals, bronze lattice, sealed doors and 
 | Heather | Highlands | Hand |
 | Journal page, compass | Chests in ruins | Open the chest |
 | Relics | Sentinels | Pick |
-| Knocker bone | Knockers. Press RT on a crop or sapling to make it grow | Sword |
+| Knocker bone | Knockers. Use it on [crops, berry bushes or saplings](#farming) | Sword |
 
 In the inventory, press A to move a stack, Y to split it, and Black to discard it.
 
@@ -475,6 +520,11 @@ XBCraft starts an autosave about every 15 seconds during play. It writes edited 
 ### Worlds
 
 Select **Continue** to resume your last world. Open **Worlds** to see all three slots, including each world's name, game mode, day and play time.
+
+| Press **A** on a free slot | Press **X** on an existing world |
+|:---:|:---:|
+| <img src="../img/guide/new-world.jpg" width="400" alt="Create a world with a name, Survival mode and a random seed"> | <img src="../img/guide/world-actions.jpg" width="400" alt="Example Farm actions menu with Save a backup selected"> |
+| Leave the seed on **Random** or enter one to share the terrain with a friend. | Choose **Save a backup** before a risky trip. To keep two playable versions, choose **Copy to a free slot**. |
 
 | Action | How it works |
 |---|---|

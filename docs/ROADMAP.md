@@ -1,84 +1,72 @@
 # XBCraft roadmap
 
-[Back to XBCraft](../README.md) · [Changelog](../CHANGELOG.md) · [1.8 release notes](releases/1.8.md)
-
-**Proposed milestones for 1.9 through 2.0.** Features and version assignments may change as we test on original Xbox hardware. We haven’t set release dates.
-
-We want players to be able to listen to a hillside, hear a clue about what’s inside and decide whether it’s worth making enough noise to dig deeper. That idea connects the next few updates, from the creatures underground to the ruins above them.
-
-| Version | Theme | Main additions |
-| --- | --- | --- |
-| 1.9 | Echoes Below | Resonance mining, Luminite, two underground creatures and the first ruins |
-| 1.10 | The Living World | Mossbacks, new vegetation, animal behavior and ambient wildlife |
-| 1.11 | Hearth and Home | Campfires, furniture, decorative blocks, farming and persistent livestock |
-| 1.12 | Forgotten Lands | More ruins, new biomes and exploration rewards |
-| 2.0 | A World of Our Own | Longer progression, unique encounters, achievements and world management |
-
-## 1.9 — Echoes Below
-
-### Listen before you dig
-
-Strike stone with a sounding hammer and listen for the reply. A hollow echo might lead to an underground chamber. Three knocks could mean something heard you first.
-
-| Response | What it could mean |
-| --- | --- |
-| Dull thud | Ordinary stone |
-| Hollow echo | Open space behind the rock |
-| Low crackle | Coal nearby |
-| Metallic ring | Iron nearby |
-| Crystalline chime | Luminite nearby |
-| Three uneven knocks | A Knocker has heard you |
-
-Pair each sound with a distinct controller vibration and a subtle crosshair cue so players can use the hammer with the volume down. Let players deliberately draw an enemy toward a sound, then take another route.
-
-### Luminite and underground life
-
-- **Luminite** would run through dark stone in bright green veins, taking its colors from the original Xbox. Start with a lantern and an upgraded resonance hammer. Later uses could include a home beacon, luminous glass, glowing bricks and arrows that briefly light their landing spot.
-- **Chimeback** would be a passive, armored cave animal with mineral plates on its back. It would answer hammer strikes, gather near exposed ore, shed crystal fragments and curl up when threatened.
-- **The Knocker** would be a blind, long-armed hunter that investigates mining and building sounds. It could imitate the rhythm of a pickaxe, search the last place it heard a player and retreat from strong light.
-- **Underground ruins** would give those sounds a destination. A hollow echo could lead to an abandoned mineshaft with timber supports or a stone shrine lit by Luminite.
-
-### Protect existing worlds
-
-Before shipping 1.9, prioritize safe recovery from failed world-index and chest reads. A failed load should leave the original files intact for a retry. Check that flowing water, leaf decay and pending mob drops survive a save and reload.
-
-## 1.10 — The Living World
-
-- Introduce the **Mossback**, a neutral woodland animal with bark and flowers on its back. It would graze near water, encourage nearby plants to grow and defend itself if attacked.
-- Add more vegetation, fireflies near water at night, morning fog around lakes and wind that changes with the weather. Explore rare meteor showers.
-- Give animals a reason to seek shelter during storms. Let thunder mask mining sounds so a storm can change how players approach a Knocker.
-
-## 1.11 — Hearth and Home
-
-- Keep livestock associated with a homestead when the player travels beyond the active simulation area. Test leaving a pen, saving far away and returning to the same animals.
-- Expand farming and add campfires for outdoor cooking.
-- Give builders more wood varieties, furniture, shutters, wool rugs and wall-mounted lanterns.
-
-## 1.12 — Forgotten Lands
-
-- Expand the first underground ruins into a network of discoveries across new biomes. Ideas include overgrown homesteads, ruined watchtowers, abandoned campsites and underground sanctuaries.
-- Match rewards to each location. A camp could supply food for the trip home, while a deep shrine might hold rare materials.
-- Add navigation aids such as a craftable compass and home coordinates in the inventory.
+[Play it now in your browser](https://darkone83.dev/XBCraft) · [Xbox release notes](releases/2.0.2.2.md) · [Changelog](../CHANGELOG.md) · [Project home](../README.md)
 
 ## 2.0 — A World of Our Own
 
-Connect exploration, crafting and settlement building through longer-term goals and encounters tied to the ruins. Add achievements and explore named worlds, a day counter and better tools for managing saves.
+**Current release · 2.0.2.2 · Phase 2, Your Worlds**
 
-## Designing for 64 MB
+We’re releasing 2.0 in four phases. The first two give you more to build with and room to keep several worlds. The next two will connect the journal pages, the Sentinels and the ruins into a journey you can follow through one of those worlds.
 
-The original **64 MB Xbox** remains the baseline. Keep the existing active mob limits while adding species. Check a small area of resident terrain only when the hammer strikes. Build ruins from compact templates using the world seed, then render them as ordinary blocks. Reuse the atlas, lighting and particle systems where possible.
+| Phase | Release | Status | What it brings |
+| --- | --- | --- | --- |
+| 1 · Foundation | 2.0.1 | Included | More block IDs, a larger texture atlas and 58 new blocks and items |
+| 2 · Your Worlds | 2.0.2 through 2.0.2.2 | Current | Three save slots, shareable seeds, working furnaces, repairs and save fixes |
+| 3 · Progression | 2.0.3 target | Proposed | Journal chapters, Luminite equipment and achievements |
+| 4 · Encounters | 2.0.4 target | Proposed | Regional guardians and a rare underground city |
 
-These initial estimates cover the proposed additions across several milestones. Actual memory use still needs to be measured on hardware.
+The remaining version numbers are targets. We’ll use patch releases within a phase for fixes as hardware testing turns them up. There are no fixed dates.
 
-| Area | Proposed additional RAM |
-| --- | ---: |
-| Three new mob species | 128–256 KB |
-| Sound effects | 256–512 KB |
-| Structure templates | 32–64 KB |
-| Textures and item models | 64–128 KB |
-| Ambient particles | 32–64 KB |
-| Resonance and AI state | 16–32 KB |
-| Other overhead | 128 KB |
-| **Total** | **656–1,184 KB** |
+### Phase 1 · Foundation
 
-For each milestone, compare free memory and worst frame time against the previous build on a 64 MB console. Include a test with active mobs, weather and new terrain loading at the same time.
+A bigger building palette had to fit the original **64 MB Xbox**. Each block still occupies one byte in the chunk grid. A table of 64 two-byte entries lets each chunk use up to 64 distinct extended block IDs alongside the original blocks. Existing block numbers stay valid.
+
+The atlas now holds 512 tiles. Using 16-bit color keeps its texture memory cost level with the previous atlas. Builders get new planks, roof tiles, stairs, slabs, plants, furniture details, black stone and bronze. The city’s building materials are already in the game. The city itself is planned for Phase 4.
+
+### Phase 2 · Your Worlds
+
+Open **Worlds** to create a Survival or Creative world. Choose a seed or let the game pick one. Sharing a seed shares the terrain, while the starting position is still random. A previous single-world save moves into the first available slot.
+
+- **2.0.2** added names, day counts, play time, biome pictures and one backup per slot. It also brought furnace queues, workbench repairs, salvaging and stepping up a block.
+- **2.0.2.1** improved file-read checks, copying and restore behavior. It also fixed glowing blocks disappearing in the distance.
+- **2.0.2.2** fixed incorrect block appearances and lighting across neighboring chunks. It also changed how the game renames worlds and replaces small save files.
+
+See [world management and recovery](GUIDE.md#save-system) for the controls and upgrade precautions.
+
+### Phase 3 · Progression
+
+A journal page can already lead you to a ruin. We want each discovery to tell you more about who built it and why the Sentinels still guard it.
+
+- Collect numbered journal chapters and read them in order, even if you discover the ruins out of order.
+- Use Luminite and Sentinel relics to craft tools and armor beyond iron.
+- Build an achievements page into the inventory, starting with the goals the game already tracks.
+
+### Phase 4 · Encounters
+
+The proposed finale is a rare underground city. Look for clues across the surface, face two or three guardians tied to different lands and uncover the route below. Each guardian should reward a different approach to the fight.
+
+Only one of these guardians should be active at a time. The city should load in pieces as you explore, using the same chunk streaming as the surrounding caves.
+
+## 2.1 · Multiplayer
+
+We’re reserving **2.1** for multiplayer. Networking, player counts and cross-platform support are still open questions. The browser edition is a separate way to play XBCraft.
+
+## Testing on original hardware
+
+The 1.12 stabilization priorities carry through every 2.0 phase. We’ll keep checking highland memory use, Sentinel balance and the upgrade path for older worlds.
+
+- On a 64 MB Xbox, compare free memory and frame times at view distance 3 while moving through steep terrain with weather, active mobs and new chunks loading.
+- Load an old settlement and check terrain seams, buildings, chests, animals and inventory. Exercise backup, restore, rename and copy with limited disk space.
+- Test large builds with many of the newer materials across chunk boundaries, then leave the area and return.
+- Keep encounters within the active mob budget and check how much memory remains when a guardian and its surroundings first load.
+
+## How we got here
+
+| Milestone | What reached the game |
+| --- | --- |
+| 1.9 · Echoes Below | Sounding hammer, Luminite, Knockers, Chimebacks and underground ruins |
+| 1.10 · The Living World | Mossbacks, new trees, forage and ambient wildlife |
+| 1.11 · Hearth and Home | Campfires, furniture, livestock, more crops, charcoal and armor |
+| 1.12 · Forgotten Lands | Deserts, marshes, highlands, ruins, the Sentinel, relics and a mini map |
+
+[Read the full release history](../CHANGELOG.md)

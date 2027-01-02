@@ -1,44 +1,57 @@
-# XbCraft mob assets
+# XBCraft mob assets
 
-Each mob is a PNG skin and a JSON file in `src`. `mobpack.py` bakes them into one `.mob` file that the Xbox can load without decoding.
+[XBCraft](../../README.md) loads each species from a single `.mob` file. [mobpack.py](mobpack.py) combines a PNG skin and a matching JSON model from [src](src) into that file. The Xbox build includes all ten species.
 
-## Build
+## Build and preview
 
-1. Install the dependencies: `pip install pillow numpy`
-2. Bake every mob: `python mobpack.py`. To bake one, run `python mobpack.py pig`.
-3. Copy the files in `out` to `src/XBCraft/Media/mobs`, and to the `mobs` folder next to `default.xbe` on the Xbox.
+Run these commands from `tools/mobs` with Python 3. This example packs the pig and previews its walk at 200 milliseconds, rotated 35 degrees.
 
-To preview a mob on your PC, run `python mobview.py view.png pig:walk:200:35`. The numbers are the time in milliseconds and the viewing angle.
+```sh
+python -m pip install pillow numpy
+python mobpack.py pig
+python mobview.py view.png pig:walk:200:35
+```
 
-To write the item icons into the block atlas, run `python icons.py path\to\texture.png`.
+Run `python mobpack.py` without names to pack every JSON file. You can also pass several names. The viewer reads the packed files in `out/` and accepts several poses on one command line.
 
-## Skin layout
+Copy the changed `.mob` files from `out/` to [src/XBCraft/Media/mobs](../../src/XBCraft/Media/mobs) before building. For a direct update, copy them to the `mobs/` directory beside `default.xbe`. The Xbox loads the filenames listed in [mobdef.cpp](../../src/XBCraft/mobdef.cpp). Adding a species also requires registering it in the game.
 
-A skin is a 4x4 grid of square tiles. In side views, the front of the mob faces left.
+## Skin and model
 
-| | 1 | 2 | 3 | 4 |
+Use a square skin with four rows of four equal tiles. The front faces left on side tiles and up on top tiles. The last row is specific to the species.
+
+| Row | 1 | 2 | 3 | 4 |
 |---|---|---|---|---|
-| Row 1 | `head_front` | `head_side` | `head_back` | `head_top` |
-| Row 2 | `body_front` | `body_side` | `body_back` | `body_top` |
-| Row 3 | `belly` | `leg_up` | `leg_low` | `arm` |
-| Row 4 | `s1` | `s2` | `s3` | `s4` |
+| 1 | `head_front` | `head_side` | `head_back` | `head_top` |
+| 2 | `body_front` | `body_side` | `body_back` | `body_top` |
+| 3 | `belly` | `leg_up` | `leg_low` | `arm` |
+| 4 | `s1` | `s2` | `s3` | `s4` |
 
-## JSON fields
+Start with [pig.json](src/pig.json) and [pig.png](src/pig.png). Model coordinates are in sixteenths of a block. The model faces −Z with its feet at Y = 0.
 
-Model sizes are in sixteenths of a block. Mobs face -Z, and their feet are at Y = 0.
-
-| Field | Meaning |
+| JSON field | What to set |
 |---|---|
-| `detail` | Pixels per tile in the art: 16 or 32 (default 32). A skin is 64x64 or 128x128 pixels, and larger pictures are shrunk to fit |
-| `gamma` | Values above 1 brighten a dark skin |
-| `scale` | Size of the whole model (default 1) |
-| `flags`, `ai` | Names from `src/XBCraft/mobfmt.h`, such as `hostile` and `chase` |
-| `stats` | Health and damage in half hearts, speed in blocks per second, and the light range for spawning |
-| `drops` | Item, minimum, maximum, and percent chance |
-| `parts` | Up to 12 animated parts. Each has a parent, a pivot, and boxes |
-| `boxes` | `at` and `size` relative to the pivot, and the tile for each face. `uv` uses part of a tile |
-| `clips` | `idle`, `walk`, `attack`, `hurt`, and `die`. Each key is `[ms, rx, ry, rz]`, with optional `x, y, z` movement |
+| `detail`, `gamma`, `scale` | Sample 16 or 32 pixels per tile. Both pack to a 128×128 skin. Gamma above 1 brightens the skin. Scale defaults to 1. |
+| `flags`, `ai` | Use names from the packer, such as `hostile` and `chase`. |
+| `stats` | Set health and damage in half-hearts, speed in blocks per second, hitbox, sight, reach, attack interval, group size and spawn light range. |
+| `drops` | Up to three entries with `item`, `min`, `max` and optional `chance` in percent. The packer's `ITEMS` values must match [item.h](../../src/XBCraft/item.h). |
+| `parts`, `boxes` | Up to 12 parts. Define parents first. Each box uses `at`, `size` and `skin`. Use `uv` to select a region within a tile. |
+| `clips` | Supply `idle`, `walk`, `attack`, `hurt` and `die`. Track keys use `[ms, rx, ry, rz]` in milliseconds and degrees, with optional `x, y, z` translation. Times must increase and stay within the clip. |
 
-## New item IDs
+See [mobfmt.h](../../src/XBCraft/mobfmt.h) for the binary layout.
 
-`icons.py` writes atlas tiles 104 to 112, in the same order as item IDs 79 to 87: wood sword, stone sword, iron sword, raw meat, cooked meat, wool, feather, cloth, and silk. Item IDs are set in `ITEMS` in `mobpack.py`, and must match `item.h`.
+## Other art in this folder
+
+The other PNG sheets feed the Xbox texture files. From `tools/mobs`, run the command for the sheet you changed.
+
+| Source in `src/` | Command |
+|---|---|
+| `items.png` (tiles 104–112) | `python icons.py ../../src/XBCraft/Media/tex/texture.png` |
+| `items2.png` | `python ../atlas/luminite.py` and `python ../atlas/living.py` for the moss icon |
+| `blocks3.png`, `plants3.png`, `icons3.png` | `python ../atlas/living.py` |
+| `blocks4.png`, `plants4.png`, `icons4.png` | `python ../atlas/hearth.py` |
+| `blocks5.png`, `plants5.png`, `icons5.png` | `python ../atlas/lands.py` |
+| `blocks6.png`, `city6.png`, `plants6.png` | `python ../atlas/wide.py` |
+| `world6.png` (save slot pictures and icons) | `python ../atlas/worlds.py` |
+
+The block and item tools update the existing 256×512 `texture.png` in place. After changing it, run `python ../atlas/embed.py` and rebuild the XBE to refresh its fallback copy. When adding tiles, increment `VERSION` in [embed.py](../atlas/embed.py) first. The save slot tool writes a separate `worlds.png`. Both PNGs live in [Media/tex](../../src/XBCraft/Media/tex).

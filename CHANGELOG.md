@@ -1,11 +1,21 @@
 # XBCraft changelog
 
-[Download 1.8](https://github.com/Darkone83/XBCraft/releases/tag/1.8) · [Installation and saves](README.md#install-or-update) · [1.8 release notes](docs/releases/1.8.md)
+[Play it now in your browser](https://darkone83.dev/XBCraft) · [Xbox 2.0.2.2](https://github.com/Darkone83/XBCraft/releases/tag/2.0.2.2) · [Release notes](docs/releases/2.0.2.2.md) · [Installation and saves](README.md#install-or-update) · [Roadmap](docs/ROADMAP.md)
 
-**Upgrading from 1.1?** The public 1.8 release includes the work from 1.2 through 1.8. Versions 1.2–1.7 below mark development builds. Back up the entire game folder before loading an older world.
+**2.0.2.2 is part of Your Worlds, the second phase of A World of Our Own.** It brings together the work from 1.9 through 2.0.2.2 for players upgrading from [1.8](docs/releases/1.8.md). The earlier 1.8 release included the work from 1.2 through 1.8.
+
+Back up your entire game folder before updating. The [save guide](docs/GUIDE.md#save-system) covers migration, backups and recovery.
 
 | Version | Highlights |
 | --- | --- |
+| [2.0.2.2](#2022--block-and-rename-fixes) | Corrected rendering across chunks and improved save and rename handling |
+| [2.0.2.1](#2021--safer-saves) | Better handling of failed reads and distant glowing blocks |
+| [2.0.2](#202--your-worlds) | Save slots, working furnaces, workbench repairs and stepping up blocks |
+| [2.0.1](#201--more-blocks) | 58 new blocks and items, ten more slab and stair materials |
+| [1.12](#112--forgotten-lands) | Deserts, marshes, highlands, surface ruins, relics and a mini map |
+| [1.11](#111--hearth-and-home) | Campfires, furniture, livestock and armor |
+| [1.10](#110--the-living-world) | Mossbacks, forests and ambient wildlife |
+| [1.9](#19--echoes-below) | Caves, Luminite and resonance mining |
 | [1.8](#18--weather-world-upgrades-and-3d-pickups) | Storms, snow, rain-fed crops, rotating drops and upgrades for older worlds |
 | [1.7](#17--farming-water-and-homesteads) | Lakes, crops, swimming, storage, bedrolls, bows and building parts |
 | [1.6](#16--sound-menus-and-video-options) | Sound effects, new font and menus, adjustable video settings |
@@ -16,7 +26,103 @@
 | [1.1](#11--mode-selection) | Creative and the Survival preview |
 | [1.0](#10--initial-release) | First public Xbox build |
 
+## 2.0.2.2 — Block and rename fixes
+
+[Public Xbox release](docs/releases/2.0.2.2.md) · Phase 2, Your Worlds
+
+- Fixed new materials appearing as ordinary stone when a chunk and its eight neighbors used more than 64 distinct extended block types between them. The issue affected rendering and lighting. The saved blocks were intact. Each chunk still supports 64 extended types alongside the original blocks.
+- Fixed a failure during world renaming that could delete `world.dat` and make the slot appear free.
+- Saves no longer write over the inventory, chest, animal, furnace and other small files in place. The game finishes writing each temporary file before replacing its predecessor. An interrupted replacement can leave files awaiting recovery.
+
+## 2.0.2.1 — Safer saves
+
+Development build.
+
+### Saves
+
+- Fixed backups that deleted good data. If a save file existed but couldn't be read, the backup treated it as missing, deleted the older copy of that file and reported success. Restores, copies and the move from older versions had the same problem.
+- Backups, restores and copies now stage a full set of files before replacing the destination. This needs free space for the whole world.
+- The game checks for unreadable files before opening a world. It identifies the problem file so you can retry or restore a backup.
+- The slot list distinguishes an unreadable `world.dat` from a missing file.
+- If a saved chunk can't be read during play, new land shows in its place, but the game never saves it over the original.
+- Inventory, chest, furnace, animal and position files with damaged contents are renamed to `.bad` instead of being overwritten.
+- If the saved position is lost in Survival, the player starts near the respawn point and keeps their items.
+
+### Graphics
+
+- Fixed crystals, lanterns, torches, candles and glowing runes that disappeared in dark places more than one or two chunks away. Crystals and other solid blocks left a hole there.
+- Crystals and other glowing blocks now glow in the hand and as drops too.
+
+## 2.0.2 — Your worlds
+
+Development build.
+
+### Worlds
+
+- Added three save slots with names, play time and a day counter. Copy, back up, restore, rename and delete worlds from the new **Worlds** screen.
+- Added a choice of seed for new worlds.
+- Each world now has its own folder in `D:\worlds`. The first start moves an existing world into a free slot.
+
+### Crafting
+
+- Furnaces have their own screen, with slots for input, fuel and output. They burn coal, charcoal, wood and more, and keep working while you're away. Four actions load them for you: smelt ore, cook food, make charcoal and bake blocks.
+- Workbenches have their own screen. Besides crafting, they repair worn tools, weapons and armor, and take things apart.
+- The Crafting tab of the inventory now shows only what you can make by hand or at a campfire.
+- Furnaces glow only while they burn.
+
+### Movement
+
+- Walk against a single block for a moment to step up onto it. Fences still keep you out.
+- Set the view to 1.5 blocks above the ground.
+
+## 2.0.1 — More blocks
+
+Development build.
+
+- Added 58 blocks and items: pine, birch and bog oak planks, timber frames, plaster, clay and slate roof tiles, seven kinds of brick and stone, reed mats, checkered floors, grates and chains.
+- Added slabs and stairs in ten more materials, including both roof tiles. They have their own group in the Crafting tab.
+- Added tulips, daisies, tall sunflowers, bluebells, clover, fronds, thistles and bamboo. Bamboo grows up to six blocks high.
+- Added flowerpots, vases, candles, bones and cobwebs. Look for them in ruins.
+- Added black stone, bronze, glowing runes, crystals and stone faces. Creative has all of them. Survival can craft the plain ones.
+- Raised the number of block types from 256 to more than 60,000. Each chunk keeps a small table of the new blocks that it uses, for up to 64 kinds per chunk. Older worlds load without conversion.
+- Raised the view from about one block to 1.75 blocks above the ground. It dips when something solid is right above you.
+- Doubled the block atlas to 512 tiles. It uses 16-bit color, so it takes no more video memory than before.
+
+## 1.12 — Forgotten Lands
+
+Development build.
+
+- Added deserts, marshes and highlands, with their own blocks, plants and recipes.
+- Added towers, camps, desert temples and marsh villages, plus the Sentinel, a guardian that drops relics.
+- Added a mini map, a compass and journal pages that mark ruins.
+- Older worlds upgrade to the deeper world format when they load. The game keeps a copy in `D:\backup`.
+- Each new game starts at a random place.
+- Fixed a memory overwrite caused by a light on the highest block of an area.
+
+## 1.11 — Hearth and Home
+
+Development build.
+
+- Added campfires with fuel, smoke and a struggle against the rain, plus charcoal and iron armor.
+- Added slabs, stairs, tables, chairs, shutters, rugs, bookshelves, hay and thatch.
+- Animals that you feed are yours, and stay when you travel. Added carrots, potatoes, eggs, milk, shears and compost.
+
+## 1.10 — The Living World
+
+Development build.
+
+- Added the Mossback, pines, birches, berries, mushrooms, reeds, butterflies, birds and fireflies.
+- Hunger now drops half as fast, and anti-aliasing is off by default.
+
+## 1.9 — Echoes Below
+
+Development build.
+
+- Added caves, Luminite, the sounding hammer, the Chimeback, the Knocker and underground ruins.
+
 ## 1.8 — Weather, world upgrades and 3D pickups
+
+[Original 1.8 release notes](docs/releases/1.8.md)
 
 ### Weather and farming
 
